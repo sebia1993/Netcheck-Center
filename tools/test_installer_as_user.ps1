@@ -147,6 +147,16 @@ try {
             '--output', $receipt, '--sha', $sha, '--version', $version)) {
         $start.ArgumentList.Add($argument)
     }
+    # A secondary logon can see the runner's taskbar without the right to add
+    # a notification icon there. Never assume this solely from a failed probe.
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    foreach ($shell in Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session") {
+        $owner = Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid
+        if ($owner.ReturnValue -eq 0 -and $owner.Sid -and $owner.Sid -ne $sid) {
+            $start.ArgumentList.Add('--foreign-explorer')
+            $start.ArgumentList.Add([string]$shell.ProcessId)
+        }
+    }
     $child = [Diagnostics.Process]::Start($start)
     try {
         if (!$child.WaitForExit(720000)) {
@@ -169,7 +179,13 @@ try {
         Write-Host ("Last phase {0}, exception {1}, test line {2}" -f $evidence.phase, $evidence.error, ($evidence.line -join ','))
         throw 'The installed candidate did not pass the standard-user lifecycle test.'
     }
-    if ($evidence.tray -cne 'verified') { Write-Warning 'No interactive Windows shell. Check tray opening and exit on a desktop.' }
+    if ($evidence.tray -cne 'verified') {
+        if ($evidence.tray -cnotin 'no-shell-interactive-test-required','different-user-shell-interactive-test-required' -or
+            $evidence.passed -cnotcontains 'tray-unavailable-notice-and-web-exit') {
+            throw 'Missing tray or fallback evidence.'
+        }
+        Write-Warning 'No own interactive Windows shell. Check packaged tray opening and exit on a desktop.'
+    }
     if ($evidence.passed -cnotcontains 'single-ipv4-loopback-only' -or
         $evidence.passed -cnotcontains 'windowed-exes-and-hidden-runtime' -or
         $evidence.passed -cnotcontains 'manual-check-completed-after-browser-exit' -or

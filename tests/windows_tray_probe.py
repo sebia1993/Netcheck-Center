@@ -25,9 +25,20 @@ def _user32():
     return api
 
 
-def available() -> bool:
+def shell_pid() -> int | None:
+    """The desktop can expose the parent logon's taskbar to a different user."""
     api = _user32()
-    return bool(api.GetShellWindow() and api.FindWindowW("Shell_TrayWnd", None))
+    hwnd = api.FindWindowW("Shell_TrayWnd", None) if api.GetShellWindow() else None
+    if not hwnd:
+        return None
+    owner = wintypes.DWORD()
+    if not api.GetWindowThreadProcessId(hwnd, ctypes.byref(owner)) or not owner.value:
+        raise AssertionError("unable to identify notification area owner")
+    return owner.value
+
+
+def available() -> bool:
+    return shell_pid() is not None
 
 
 def find(pid: int, timeout: float = 10) -> int:

@@ -22,6 +22,17 @@ SCRIPT = ROOT / "tools" / "build-installer.ps1"
 
 
 class InstalledChecks(unittest.TestCase):
+    def test_tray_fallback_requires_confirmed_absent_or_foreign_shell(self):
+        mode = lifecycle.tray_mode
+        self.assertEqual(mode(None, [], False), "no-shell-interactive-test-required")
+        self.assertEqual(mode(42, [42], False), "different-user-shell-interactive-test-required")
+        for shell in (None, 42, 99):
+            self.assertEqual(mode(shell, [42], True), "probe")
+        with self.assertRaises(AssertionError):
+            mode(99, [42], False)
+        with self.assertRaises(AssertionError):
+            mode(42, [42], None)
+
     def listener(self, extra):
         def netstat(command, **options):
             output = ("TCP 127.0.0.1:54123 0.0.0.0:0 LISTENING 91\r\n"

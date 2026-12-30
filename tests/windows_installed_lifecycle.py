@@ -214,6 +214,18 @@ def rows(db):
         return conn.execute("select count(*) from runs").fetchone()[0]
 
 
+def tray_mode(shell_pid, foreign_explorers, registered):
+    """A missing icon on the test user's own taskbar is always an error."""
+    check(type(registered) is bool, "missing tray status")
+    if registered:
+        return "probe"
+    if shell_pid is None:
+        return "no-shell-interactive-test-required"
+    if shell_pid in foreign_explorers:
+        return "different-user-shell-interactive-test-required"
+    raise AssertionError("tray unavailable on own desktop")
+
+
 class Lifecycle:
     def __init__(self, opts, proof, launch_browser, env, urls):
         self.o, self.proof, self.launch_browser = opts, proof, launch_browser
@@ -348,8 +360,24 @@ class Lifecycle:
             extra, _ = self.open(self.o.version, pid)
             extra.close()
         self.log.append("concurrent-shortcuts-and-scheduled-launch")
-        if tray.available():
-            hwnd = tray.find(pid)
+        auth = {"X-NC-Token": page.evaluate("window.NC_TOKEN")}
+        response = page.request.get(page.url + "api/state", headers=auth)
+        check(response.status == 200, "tray state unavailable")
+        try:
+            mode = tray_mode(tray.shell_pid(), self.o.foreign_explorer, response.json().get("tray_available"))
+            self.proof["tray"] = mode
+            if mode == "probe":
+                hwnd = tray.find(pid)
+            else:
+                from playwright.sync_api import expect
+                expect(page.locator("#runtimeNotice")).to_be_visible()
+                expect(page.locator("#runtimeText")).to_contain_text("트레이를 사용할 수 없습니다")
+                expect(page.locator("#quitBtn")).to_be_visible()
+        except Exception:
+            # Release the disposable profile on a failed assertion as well.
+            self.quit(page, pid)
+            raise
+        if mode == "probe":
             page.close()
             time.sleep(1.7)
             tray.open_window(hwnd)
@@ -360,8 +388,8 @@ class Lifecycle:
             self.log.append("tray-open-and-exit")
             self.proof["tray"] = "verified"
         else:
-            self.proof["tray"] = "no-shell-interactive-test-required"
             self.quit(page, pid)
+            self.log.append("tray-unavailable-notice-and-web-exit")
 
     def background_check(self):
         # Only the isolated demo engine performs a collection in this fixture.
@@ -514,6 +542,7 @@ def main():
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--foreign-explorer", type=int, action="append", default=[])
     opts = parser.parse_args()
     import win32api
     from playwright.sync_api import sync_playwright
