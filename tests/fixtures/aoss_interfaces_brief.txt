@@ -1,0 +1,13 @@
+
+ Status and Counters - Port Status
+
+                         | Intrusion                           Flow  Bcast
+  Port         Type      | Alert     Enabled Status Mode       Ctrl  Limit
+  ------------ --------- + --------- ------- ------ ---------- ----- ------
+  1            SFP+SR    | No        Yes     Up     10GigFD    off   0
+  2            SFP+SR    | No        Yes     Up     10GigFD    off   0
+  3            SFP+SR    | No        Yes     Up     10GigFD    off   0
+  4            SFP+SR    | No        Yes     Up     10GigFD    off   0
+  5            SFP+SR    | No        No      Down   10GigFD    off   0
+  A1           QSFP+SR4  | No        Yes     Up     40GigFD    off   0
+  A2           QSFP+SR4  | No        Yes     Up     40GigFD    off   0

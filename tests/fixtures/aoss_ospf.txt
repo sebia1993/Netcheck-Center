@@ -1,0 +1,6 @@
+
+ OSPF Neighbor Information
+
+  Router ID       Pri IP Address      NbIfState State    Rxmt QLen Events
+  --------------- --- --------------- --------- -------- --------- ------
+  192.0.2.201     1   192.0.2.201     DR        FULL     0         6

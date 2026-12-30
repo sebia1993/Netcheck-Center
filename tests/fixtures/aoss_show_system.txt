@@ -1,0 +1,20 @@
+
+ Status and Counters - General System Information
+
+  System Name        : SNU-BB-01
+  System Contact     :
+  System Location    :
+  MAC Age Time (sec) : 300
+  Time Zone          : 540
+  Daylight Time Rule : None
+
+  Software revision  : KB.16.01.0009        Base MAC Addr      : 941882-0a0b0c
+  ROM Version        : KB.16.01.0008        Serial Number      : SG00000000
+
+  Up Time            : 128 days             Memory   - Total   : 1,001,840,640
+  CPU Util (%)       : 4                               Free    : 762,371,072
+
+  IP Mgmt  - Pkts Rx : 1234567              Packet   - Total   : 6600
+             Pkts Tx : 1234000              Buffers    Free    : 4345
+                                                       Lowest  : 4220
+                                                       Missed  : 0

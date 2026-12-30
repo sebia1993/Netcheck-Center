@@ -1,0 +1,139 @@
+"""Installed web exit must finish autosaves and protect manual drafts."""
+import os
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+from nc.config import ConfigStore
+from tests.product_browser import BROWSER_SELECTED, acceptance_screen, launch_options
+from tests.test_installed_web import LocalFixture
+
+
+@unittest.skipUnless(BROWSER_SELECTED, "Select a local Chromium browser or Edge")
+class SettingsExitBrowser(LocalFixture):
+    def setUp(self):
+        super().setUp()
+        from playwright.sync_api import sync_playwright, expect
+        self.expect = expect
+        pw = self.enterContext(sync_playwright())
+        browser = self.enterContext(pw.chromium.launch(**launch_options()))
+        self.page = page = browser.new_page(viewport={"width": 1440, "height": 980}, locale="ko-KR")
+        self.errors, self.posts, self.dialogs = [], [], []
+        page.on("pageerror", lambda err: self.errors.append(str(err)))
+        page.goto(f"{self.origin}/#ticket={self.session.issue()}&window=1234567812345678")
+        page.locator('[data-tab="settings"]').click()
+        self.row = page.locator('#devBody tr[data-id="bb1"]')
+        self.name = self.row.locator('[data-f="name"]')
+        expect(self.name).to_have_value("백본 1호기")
+        page.on("request", self.record_post)
+        page.on("dialog", self.confirm)
+
+    def record_post(self, request):
+        if request.method == "POST":
+            self.posts.append(urlsplit(request.url).path)
+
+    def confirm(self, dialog):
+        self.dialogs.append(dialog.message)
+        if self.accept:
+            dialog.accept()
+        else:
+            dialog.dismiss()
+
+    def quit(self, accept=True):
+        self.accept = accept
+        self.dialogs.clear()
+        self.page.locator("#quitBtn").click()
+
+    def assert_stopped(self):
+        self.expect(self.page.get_by_role("heading", name="프로그램을 종료했습니다.")).to_be_visible()
+        self.assertTrue(self.session.stopped.is_set())
+
+    def test_quit_flushes_pending_name_and_stops_refresh(self):
+        self.name.fill("수정한 백본")
+        self.expect(self.page.locator("#devAutoNote")).to_contain_text("자동 저장 대기")
+        self.quit()
+        self.assert_stopped()
+        writes = [p for p in self.posts if p in ("/api/config", "/api/quit")]
+        self.assertEqual(writes, ["/api/config", "/api/quit"])
+        saved = ConfigStore(self.root / "config.json").get()
+        self.assertEqual(next(d["name"] for d in saved["devices"] if d["id"] == "bb1"), "수정한 백본")
+        self.posts.clear()
+        self.page.evaluate("""() => {
+            window.dispatchEvent(new Event("focus"));
+            document.dispatchEvent(new Event("visibilitychange"));
+        }""")
+        self.page.wait_for_timeout(5100)  # Cross both the autosave and refresh deadlines.
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.errors, [])
+
+    def test_invalid_address_and_failed_save_keep_edits_open(self):
+        ip = self.row.locator('[data-f="host"]')
+        original = ip.input_value()
+        ip.fill("192.0.2.999")
+        self.quit()
+        self.expect(self.page.locator("#devAutoNote")).to_contain_text("저장 보류")
+        self.expect(ip).to_have_value("192.0.2.999")
+        self.assertNotIn("/api/config", self.posts)
+        self.assertNotIn("/api/quit", self.posts)
+        self.assertFalse(self.session.stopped.is_set())
+
+        self.page.route("**/api/config", lambda route: route.fulfill(status=500, json={"error": "저장 실패"}))
+        ip.fill(original)
+        self.name.fill("재시도할 백본")
+        self.quit()
+        self.expect(self.page.locator("#devAutoNote")).to_contain_text("저장 실패")
+        self.expect(self.name).to_have_value("재시도할 백본")
+        self.assertIn("/api/config", self.posts)
+        self.assertNotIn("/api/quit", self.posts)
+        self.assertFalse(self.session.stopped.is_set())
+        self.assertEqual(self.errors, [])
+
+    def test_copy_failure_during_quit_keeps_original_and_allows_retry(self):
+        self.enterContext(patch.dict(os.environ, NC_STATE_DIR=str(self.root / "pc")))
+        cfg = self.engine.cfg
+        cfg.backup = True
+        cfg.save(cfg.get())
+        previous = cfg.backup_path().read_bytes()
+        self.name.fill("백본 원본 저장")
+        with patch("nc.secure.protect_text", side_effect=OSError("copy failure")):
+            self.quit()
+            self.expect(self.page.locator("#backupBanner")).to_be_visible()
+        self.assertNotIn("/api/quit", self.posts)
+        self.assertEqual(cfg.backup_path().read_bytes(), previous)
+        self.assertEqual(ConfigStore(cfg.path).get()["devices"][0]["name"], "백본 원본 저장")
+        self.page.locator("#sSite").fill("아직 저장하지 않은 이름")
+        retry = self.page.locator("#retryBackup")
+        retry.scroll_into_view_if_needed()
+        acceptance_screen(self.page, "backup-retry.png")
+        retry.click()
+        self.expect(self.page.locator("#backupBanner")).to_be_hidden()
+        restored = ConfigStore(self.root / "recovered.json", backup=True)
+        self.assertEqual(restored.get()["devices"][0]["name"], "백본 원본 저장")
+        self.assertNotEqual(restored.get()["site_name"], "아직 저장하지 않은 이름")
+        self.expect(self.page.locator("#sSite")).to_have_value("아직 저장하지 않은 이름")
+        self.assertEqual(self.errors, [])
+
+    def test_manual_settings_and_credentials_require_explicit_discard(self):
+        site = self.page.locator("#sSite")
+        user = self.page.locator("#user-shared")
+        previous = site.input_value()
+        for field, draft in ((site, "변경한 사업장"), (user, "draft-user")):
+            field.fill(draft)
+            self.quit(accept=False)
+            self.assertEqual(len(self.dialogs), 1)
+            self.assertIn("저장하지 않은", self.dialogs[0])
+            self.assertIn("버리고", self.dialogs[0])
+            self.expect(field).to_have_value(draft)
+            self.assertFalse(self.session.stopped.is_set())
+            self.assertNotIn("/api/quit", self.posts)
+            site.fill(previous)  # Also exercise an account-only draft.
+        site.fill("변경한 사업장")
+        self.quit()
+        self.assert_stopped()
+        self.assertEqual(len(self.dialogs), 1)
+        self.assertIn("버리고", self.dialogs[0])
+        self.assertNotIn("/api/config", self.posts)
+        self.assertNotIn("/api/credentials", self.posts)
+        self.assertEqual(self.engine.cfg.get()["site_name"], previous)
+        self.assertEqual(self.engine.creds.get("shared").username, "u")
+        self.assertEqual(self.errors, [])

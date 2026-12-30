@@ -1,0 +1,524 @@
+name: Windows 프로그램(EXE) 빌드
+run-name: "Windows · ${{ inputs.publish_release && '정식 배포 전 검증 및 게시' || '검증 전용' }} · ${{ github.ref_name }}"
+
+# 개발 중에는 python -m tests.run_local로 검증합니다.
+# 개선 묶음 완료 또는 정식 배포 전에만 수동으로 실행합니다.
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "검증 성공 후 정식판 게시 (main 전용, 검증만 할 때는 선택 해제)"
+        type: boolean
+        default: false
+      source_sha:
+        description: "게시할 때만 입력 · 검증을 마친 main 커밋의 40자리 SHA"
+        type: string
+      acceptance_evidence:
+        description: "게시할 때만 입력 · 같은 SHA의 신규·기존 인수 및 Windows 검증 기록"
+        type: string
+
+permissions:
+  contents: read
+
+# main의 검증 및 수동 발행을 직렬화합니다.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: 정식 발행 요청의 SHA 및 검증 기록 확인
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+        shell: pwsh
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          ACCEPTANCE_EVIDENCE: ${{ inputs.acceptance_evidence }}
+        run: |
+          if ($env:GITHUB_REF -cne "refs/heads/main") { throw "main에서만 정식 발행할 수 있습니다." }
+          if ($env:SOURCE_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:SOURCE_SHA -cne $env:GITHUB_SHA) {
+            throw "요청 SHA와 실행 SHA가 다릅니다."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:ACCEPTANCE_EVIDENCE) -or
+              -not $env:ACCEPTANCE_EVIDENCE.Contains($env:SOURCE_SHA)) {
+            throw "요청 SHA를 명시한 인수 검증 근거가 필요합니다."
+          }
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 패키지 설치 (검증된 빌드 버전)
+        shell: pwsh
+        run: |
+          python -m pip install -r requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { throw "패키지 설치 실패: $LASTEXITCODE" }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { throw "패키지 의존성 확인 실패: $LASTEXITCODE" }
+
+      - name: 프런트엔드 상태 회귀 테스트
+        shell: pwsh
+        run: |
+          node --test tests/test_web_state.js tests/test_release_ui.cjs
+          if ($LASTEXITCODE -ne 0) { throw "프런트엔드 테스트 실패: $LASTEXITCODE" }
+
+      - name: 자동 시작 대상 및 빌드 실패 회귀 테스트
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python tests/windows_autostart_check.py
+          if ($LASTEXITCODE -ne 0) { throw "배포 스크립트 테스트 실패: $LASTEXITCODE" }
+
+      - name: 테스트 (파서 + 가짜 SSH 장비 종단 테스트)
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python -m unittest discover -s tests -t . -v *> test.log
+          $code = $LASTEXITCODE
+          Get-Content test.log
+          if ($code -ne 0) {
+            $lines = Get-Content test.log
+            $lines | Select-String -Pattern "\.\.\. (FAIL|ERROR)$" | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            $start = ($lines | Select-String -Pattern "^={20,}" | Select-Object -First 1).LineNumber
+            if ($start) { $lines[($start - 1)..([Math]::Min($lines.Count - 1, $start + 70))] | Where-Object { $_.Trim() } | ForEach-Object { Write-Output "::error::$_" } }
+            exit 1
+          }
+
+      - name: 기존 정식판 소스 고정 (22대 합성 비교 전용)
+        uses: actions/checkout@v4
+        with:
+          ref: 1d2df035a43340392429d09827eb21063a6231d8
+          path: legacy-acceptance-source
+          persist-credentials: false
+
+      - name: 이전 정식판과 22대 기본 점검·모델별 명령 범위 비교
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          $baseline = (git -C legacy-acceptance-source rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $baseline -cne '1d2df035a43340392429d09827eb21063a6231d8') { throw "기준 커밋 불일치" }
+          python tests/upgrade_fleet_acceptance.py legacy-acceptance-source *> upgrade_fleet_check.log
+          $code = $LASTEXITCODE
+          Get-Content upgrade_fleet_check.log
+          if ($code -ne 0) { throw "22대 기본 동작 비교 실패: $code" }
+
+      - name: 22대 합성 비교 결과 보관
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetcheckCenter_upgrade_fleet_checks
+          path: upgrade_fleet_check.log
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: 실제 Edge 브라우저 HTTP 실패·복구 및 모바일 화면 회귀 테스트
+        id: browser
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python -m venv --system-site-packages .browser-venv
+          if ($LASTEXITCODE -ne 0) { throw "브라우저 테스트 환경 생성 실패: $LASTEXITCODE" }
+          & .\.browser-venv\Scripts\python.exe -m pip install -r requirements-test.txt
+          if ($LASTEXITCODE -ne 0) { throw "브라우저 테스트 패키지 설치 실패: $LASTEXITCODE" }
+          & .\.browser-venv\Scripts\python.exe -m pip check
+          if ($LASTEXITCODE -ne 0) { throw "브라우저 테스트 의존성 확인 실패: $LASTEXITCODE" }
+          & .\.browser-venv\Scripts\python.exe tests/windows_browser_check.py *> browser_check.log
+          $code = $LASTEXITCODE
+          Get-Content browser_check.log
+          if ($code -ne 0) {
+            Get-Content browser_check.log | Select-Object -Last 60 | Out-String | ForEach-Object { Write-Output ("::error::" + ($_ -replace "%","%25" -replace "`r","" -replace "`n","%0A")) }
+            exit 1
+          }
+
+      - name: 실제 Edge 초기 상태·화면·요청 세 경로 반복 진단
+        id: startup_evidence
+        if: ${{ !cancelled() && steps.browser.outcome != 'skipped' }}
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+          NC_TEST_EDGE: "1"
+          NC_TEST_CHROMIUM: ""
+        run: |
+          & .\.browser-venv\Scripts\python.exe -m tests.run_edge_startup_evidence *> edge_startup_evidence.log
+          $code = $LASTEXITCODE
+          Get-Content edge_startup_evidence.log
+          if ($code -ne 0) { throw "초기 상태 Edge 반복 검증 실패: $code" }
+
+      - name: 실제 Edge 장비 계정·모델 명령·스위치 등록·IFNET·실행 분류 제품 테스트
+        id: product_browser
+        if: ${{ !cancelled() && steps.browser.outcome != 'skipped' }}
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+          NC_TEST_EDGE: "1"
+          NC_TEST_CHROMIUM: ""
+          NC_BROWSER_TELEMETRY_ALL: "1"
+        run: |
+          & .\.browser-venv\Scripts\python.exe -m tests.run_product_browser *> product_browser_check.log
+          $code = $LASTEXITCODE
+          Get-Content product_browser_check.log
+          if ($code -ne 0) { throw "제품 브라우저 테스트 실패: $code" }
+
+      - name: 실제 Edge 구성도 종료 경합 기준 대조 및 반복 검증
+        id: topology_teardown
+        if: ${{ !cancelled() && steps.browser.outcome != 'skipped' }}
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+          NC_TEST_EDGE: "1"
+          NC_TEST_CHROMIUM: ""
+        run: |
+          & .\.browser-venv\Scripts\python.exe -m tests.run_topology_teardown_evidence *> topology_teardown_evidence.log
+          $code = $LASTEXITCODE
+          Get-Content topology_teardown_evidence.log
+          if ($code -ne 0) { throw "구성도 종료 경합 대조 및 반복 실패: $code" }
+
+      - name: 브라우저 회귀 테스트 결과 보관
+        uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.browser.outcome != 'skipped' }}
+        continue-on-error: true
+        with:
+          name: NetcheckCenter_browser_checks
+          path: |
+            browser_check.log
+            product_browser_check.log
+            edge_startup_evidence.log
+            topology_teardown_evidence.log
+            browser-artifacts/
+          retention-days: 3
+
+      - name: EXE 빌드 (소스 버전·커밋 포함)
+        shell: pwsh
+        run: ./tools/build_exe.ps1 -SkipInstall -BuildOnly
+
+      - name: 패키지 EXE 스위치 등록 검증 (격리된 합성 SSH)
+        id: packaged_registration
+        shell: pwsh
+        env:
+          NC_TEST_RUNNER: ${{ runner.environment }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          & .\.browser-venv\Scripts\python.exe tests\windows_switch_registration_partial_check.py dist\NetcheckCenter\NetcheckCenter.exe *> packaged_registration_negative.log
+          $code = $LASTEXITCODE
+          Get-Content packaged_registration_negative.log
+          if ($code -ne 0) { throw "패키지 등록 거부 경로 실패: $code" }
+          & .\.browser-venv\Scripts\python.exe tests\windows_switch_registration_positive_check.py dist\NetcheckCenter\NetcheckCenter.exe *> packaged_registration_positive.log
+          $code = $LASTEXITCODE
+          Get-Content packaged_registration_positive.log
+          if ($code -ne 0) { throw "패키지 정상 등록 검증 실패: $code" }
+
+      - name: 패키지 등록 시험 결과 보관
+        if: ${{ always() && steps.packaged_registration.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetcheckCenter_packaged_registration_checks
+          path: packaged_registration_*.log
+          retention-days: 3
+
+      - name: 실행 확인 (데모 1회 점검)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\NetcheckCenter\NetcheckCenter.exe -ArgumentList "--demo","--check-once" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "EXE 실행 실패: $($p.ExitCode)" }
+          if (-not (Test-Path dist\NetcheckCenter\data-demo\netcheck.sqlite3)) { throw "점검 결과가 저장되지 않았습니다" }
+          Remove-Item -Recurse -Force dist\NetcheckCenter\data-demo
+
+      - name: 실행 확인 (계정 저장 → SSH 점검 → 재시작 후 계정 유지)
+        shell: pwsh
+        env:
+          NC_TEST_RUNNER: ${{ runner.environment }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python tests\windows_exe_check.py dist\NetcheckCenter\NetcheckCenter.exe *> exe_check.log
+          $code = $LASTEXITCODE
+          Get-Content exe_check.log
+          if ($code -ne 0) {
+            Get-Content exe_check.log | Select-Object -Last 40 | Out-String | ForEach-Object { Write-Output ("::error::" + ($_ -replace "%","%25" -replace "`r","" -replace "`n","%0A")) }
+            exit 1
+          }
+
+      - name: 실행 확인 (중복 실행 방지, 이전 버전 자동 교체, 포트 독점)
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python tests\windows_instance_check.py dist\NetcheckCenter\NetcheckCenter.exe *> inst_check.log
+          $code = $LASTEXITCODE
+          Get-Content inst_check.log
+          Remove-Item -Recurse -Force dist\NetcheckCenter\data-demo -ErrorAction SilentlyContinue
+          if ($code -ne 0) {
+            Get-Content inst_check.log | Select-Object -Last 40 | Out-String | ForEach-Object { Write-Output ("::error::" + ($_ -replace "%","%25" -replace "`r","" -replace "`n","%0A")) }
+            exit 1
+          }
+
+      - name: 실행 확인 (프로그램 창 열기, 창 닫으면 완전 종료, 엑셀 저장, 알림)
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python tests\windows_window_check.py dist\NetcheckCenter\NetcheckCenter.exe *> win_check.log
+          $code = $LASTEXITCODE
+          Get-Content win_check.log
+          Remove-Item -Recurse -Force dist\NetcheckCenter\data-demo, dist\NetcheckCenter\보고서 -ErrorAction SilentlyContinue
+          if ($code -ne 0) {
+            Get-Content win_check.log | Select-Object -Last 40 | Out-String | ForEach-Object { Write-Output ("::error::" + ($_ -replace "%","%25" -replace "`r","" -replace "`n","%0A")) }
+            exit 1
+          }
+
+      - name: 실행 확인 (창을 닫아도 자동 점검 - 작업 스케줄러)
+        id: scheduler
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python tests\windows_task_check.py dist\NetcheckCenter\NetcheckCenter.exe *> task_check.log
+          $code = $LASTEXITCODE
+          Get-Content task_check.log
+          if ($code -ne 0) {
+            Get-Content task_check.log | Select-Object -Last 40 | Out-String | ForEach-Object { Write-Output ("::error::" + ($_ -replace "%","%25" -replace "`r","" -replace "`n","%0A")) }
+            exit 1
+          }
+
+      - name: 현장용 격리 스케줄러 검증 도구 확인
+        id: field_scheduler
+        shell: pwsh
+        env:
+          QUALIFIED_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          powershell.exe -NoProfile -File tools\verify_windows_task.ps1 -ExePath dist\NetcheckCenter\NetcheckCenter.exe -OutputPath "$PWD/field_task_evidence.json" *> field_task_check.log
+          $code = $LASTEXITCODE
+          Get-Content field_task_check.log
+          if ($code -eq 2) {
+            if ($env:QUALIFIED_RELEASE -ceq "true") {
+              throw "정식 발행은 격리 스케줄러 검증 보류 상태에서 할 수 없습니다."
+            }
+            Write-Output "::warning::격리 도구에서 새로운 0x80041320을 확인했습니다. 직접 데모 실행은 검증했지만 실제 InteractiveToken 트리거는 로그인 세션에서 추가 확인이 필요합니다."
+          } elseif ($code -ne 0) {
+            Get-Content field_task_check.log | Select-Object -Last 40 | Out-String | ForEach-Object { Write-Output ("::error::" + ($_ -replace "%","%25" -replace "`r","" -replace "`n","%0A")) }
+            exit 1
+          }
+          exit 0
+
+      - name: 실제 스케줄러 저장 계정·미저장 예외 장비 검증
+        id: scheduler_account_scope
+        shell: pwsh
+        env:
+          NC_TEST_RUNNER: ${{ runner.environment }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python tests\windows_scheduled_account_scope_check.py dist\NetcheckCenter\NetcheckCenter.exe *> scheduler_account_scope.log
+          $code = $LASTEXITCODE
+          Get-Content scheduler_account_scope.log
+          if ($code -ne 0) { throw "스케줄러 계정 범위 시험 실패: $code" }
+
+      - name: 스케줄러 실행 근거 보관
+        uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.scheduler.outcome != 'skipped' }}
+        continue-on-error: true
+        with:
+          name: NetcheckCenter_scheduler_checks
+          path: |
+            task_check.log
+            task_trigger_evidence.json
+            field_task_check.log
+            field_task_evidence.json
+            scheduler_account_scope.log
+          retention-days: 3
+
+      - name: 이전 폴더 실행 방식 회귀용 ZIP 만들기
+        id: package
+        shell: pwsh
+        run: ./tools/build_exe.ps1 -PackageOnly -ArchivePath "$PWD/NetcheckCenter_windows.zip"
+
+      - name: 최종 ZIP 새 프로필·이전 데모 프로필 재실행 검증
+        id: package_relaunch
+        if: ${{ runner.environment == 'github-hosted' && steps.package.outcome == 'success' }}
+        shell: pwsh
+        env:
+          NC_TEST_RUNNER: ${{ runner.environment }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          & .\.browser-venv\Scripts\python.exe tests\windows_package_relaunch_check.py NetcheckCenter_windows.zip legacy-acceptance-source package_relaunch_evidence.json *> package_relaunch.log
+          $code = $LASTEXITCODE
+          Get-Content package_relaunch.log
+          if ($code -ne 0) { throw "최종 ZIP 재실행 검증 실패: $code" }
+
+      - name: 최종 ZIP 재실행 검증 결과 보관
+        if: ${{ always() && (steps.package_relaunch.outcome == 'success' || steps.package_relaunch.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetcheckCenter_package_relaunch_checks
+          path: |
+            package_relaunch.log
+            package_relaunch_evidence.json
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: 02-A 실제 Windows 예약 작업 겹침·닫힌 창 대조
+        id: native_overlap_02a
+        if: ${{ !cancelled() && runner.environment == 'github-hosted' && steps.package_relaunch.outcome == 'success' }}
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python tests\windows_task_overlap_02a.py *> task_overlap_02a.log
+          $code = $LASTEXITCODE
+          Get-Content task_overlap_02a.log
+          if ($code -ne 0) { throw "02-A 실제 Windows 겹침 검증 실패: $code" }
+
+      - name: 05 실제 Windows 창 종료·버전 교체 경계
+        id: native_shutdown_05
+        if: ${{ !cancelled() && runner.environment == 'github-hosted' && steps.package_relaunch.outcome == 'success' }}
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python -m tests.windows_shutdown_matrix *> shutdown_matrix_05.log
+          $code = $LASTEXITCODE
+          Get-Content shutdown_matrix_05.log
+          if ($code -ne 0) { throw "05 창 종료·교체 검증 실패: $code" }
+
+      - name: 05 실제 Windows 예약 작업 중단·다음 실행 경계
+        id: native_interrupt_05
+        if: ${{ !cancelled() && runner.environment == 'github-hosted' && steps.package_relaunch.outcome == 'success' }}
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python tests\windows_scheduler_interruption_check.py --output scheduler_interruption_evidence.json *> scheduler_interruption.log
+          $code = $LASTEXITCODE
+          Get-Content scheduler_interruption.log
+          if ($code -ne 0) { throw "05 실제 예약 작업 중단 검증 실패: $code" }
+
+      - name: 02-A·05 실제 Windows 추가 검수 근거 보관
+        if: ${{ always() && runner.environment == 'github-hosted' && steps.package_relaunch.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetcheckCenter_native_overlap_shutdown_evidence
+          path: |
+            task_overlap_02a.log
+            task_overlap_02a_evidence.json
+            shutdown_matrix_05.log
+            shutdown_matrix_05_evidence.json
+            scheduler_interruption.log
+            scheduler_interruption_evidence.json
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: 이전 ZIP 이관 시험에 사용할 v1.9.1 소스 고정
+        uses: actions/checkout@v4
+        with:
+          ref: b6709c14d68f7db534431a8370cfccd803188421
+          path: legacy-zip-source
+          persist-credentials: false
+
+      - name: Windows 설치 도구 확인
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path -LiteralPath $compiler)) {
+            $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+            Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
+            if ((Get-FileHash -LiteralPath $setup).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw 'Inno Setup installer digest mismatch' }
+            $proc = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS' -WindowStyle Hidden -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Inno Setup installation failed: $($proc.ExitCode)" }
+          }
+          if (!(Test-Path -LiteralPath $compiler)) { throw 'Inno Setup 6 compiler missing' }
+
+      - name: 이전 설치 시험본과 최종 단일 EXE 빌드
+        shell: pwsh
+        run: |
+          # The initial installed release has no earlier public installer. Give
+          # the fixture a distinct, lower embedded version and never publish it.
+          ./tools/build_exe.ps1 -SkipInstall -BuildOnly -Installed -PreviousFixtureVersion "1.9.99"
+          ./tools/build-installer.ps1 -Payload dist/NetcheckCenter -OutputDirectory previous-fixture
+          ./tools/build_exe.ps1 -SkipInstall -BuildOnly -Installed
+          ./tools/build-installer.ps1 -Payload dist/NetcheckCenter -OutputDirectory installer-output
+
+      - name: 별도 일반 사용자로 실제 설치·브라우저·업데이트·제거 범위 시험
+        id: installed_lifecycle
+        shell: pwsh
+        run: |
+          python -m pip install -r requirements-test.txt
+          if ($LASTEXITCODE -ne 0) { throw "설치본 시험 도구 준비 실패" }
+          ./tools/test_installer_as_user.ps1 -Installer installer-output/NetcheckCenter.exe -Previous previous-fixture/NetcheckCenter.exe -Output installed-lifecycle.json
+          $proof = Get-Content -LiteralPath installed-lifecycle.json -Raw | ConvertFrom-Json
+          $candidate = Get-Content -LiteralPath installer-output/NetcheckCenter.build.json -Raw | ConvertFrom-Json
+          if ($proof.ok -isnot [bool] -or !$proof.ok -or $proof.commit -cne $env:GITHUB_SHA -or
+              $proof.version -cne $candidate.version -or $proof.sha256 -cne $candidate.sha256 -or
+              (Get-FileHash installer-output/NetcheckCenter.exe).Hash -cne $proof.sha256) {
+            throw "설치 시험 및 게시 대상 EXE가 일치하지 않습니다."
+          }
+
+      - name: 설치 검증 기록 보관
+        if: ${{ always() && steps.installed_lifecycle.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetcheckCenter_installed_evidence
+          path: installed-lifecycle.json
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: 검증한 Windows 배포본과 빌드 정보 보관
+        if: ${{ inputs.publish_release }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetcheckCenter_windows
+          path: |
+            installer-output/NetcheckCenter.exe
+            installer-output/NetcheckCenter.exe.sha256
+            installer-output/NetcheckCenter.build.json
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release && needs.build.result == 'success' }}
+    needs: build
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: NetcheckCenter_windows
+      - name: 검증한 main 커밋의 신규 정식판만 게시
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: ./tools/publish_qualified_release.ps1

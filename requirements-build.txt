@@ -1,0 +1,13 @@
+# Windows build versions exercised by CI run 40815690229 (job 123256080464).
+-r requirements.txt
+netmiko==4.8.0
+paramiko==3.5.1
+# Netmiko requires PyYAML. Pin its transitive dependency for reproducible builds.
+PyYAML==6.0.3
+openpyxl==3.1.5
+keyring==25.7.0 ; sys_platform == "win32"
+pywin32==311 ; sys_platform == "win32"
+qrcode==8.2
+cryptography==50.0.2
+PyInstaller==6.22.3
+pyinstaller-hooks-contrib==2026.9

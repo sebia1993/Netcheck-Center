@@ -1,0 +1,4 @@
+4 percent busy, from 300 sec ago
+1 sec ave: 6 percent busy
+5 sec ave: 5 percent busy
+1 min ave: 4 percent busy

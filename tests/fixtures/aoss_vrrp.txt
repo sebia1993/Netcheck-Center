@@ -1,0 +1,16 @@
+
+ VRRP Global Statistics Information
+
+  VRRP Enabled                       : Yes
+  Invalid VRID Pkts Rx               : 0
+
+ VRRP Virtual Router Statistics Information
+
+  VLAN ID                            : 10
+  Virtual Router ID                  : 1
+  Protocol                           : IPv4
+  State                              : Master
+  Up Time                            : 128 days
+  Virtual MAC Address                : 00005e-000101
+  Master's IP Address                : 192.0.2.62
+  Associated IP Addr Count           : 1

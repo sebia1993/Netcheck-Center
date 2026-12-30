@@ -1,0 +1,8 @@
+
+                           LACP
+
+   PORT   LACP      TRUNK     PORT      LACP      LACP
+   NUMB   ENABLED   GROUP     STATUS    PARTNER   STATUS
+   ----   -------   -------   -------   -------   -------
+   A1     Active    Trk1      Up        Yes       Success
+   A2     Active    Trk1      Up        Yes       Success

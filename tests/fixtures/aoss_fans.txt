@@ -1,0 +1,7 @@
+
+Fan Information
+  Num  | State       | Failures
+-------+-------------+----------
+Sys-1  | Fan OK      | 0
+Sys-2  | Fan OK      | 0
+Sys-3  | Fan OK      | 0
