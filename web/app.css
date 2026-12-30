@@ -601,7 +601,9 @@ details.logs summary { cursor: pointer; color: var(--muted); }
 .node[data-level="empty"] .art { opacity: .35; }
 
 /* 버튼 여러 개 확인 창(관리자 확인 지우기: 다시 점검 / 지우기만 / 취소) */
-.choose-wrap { position: fixed; inset: 0; background: rgba(15, 23, 42, .45); display: grid; place-items: center; z-index: 1000; padding: 16px; }
+.choose-wrap[open] { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  border: 0; margin: 0; background: transparent; display: grid; place-items: center; padding: 16px; }
+.choose-wrap::backdrop { background: rgba(15, 23, 42, .45); }
 .choose { background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow);
   width: min(560px, 100%); padding: 22px 22px 18px; }
 .choose-msg { white-space: pre-wrap; font-size: 14px; line-height: 1.6; max-height: 50vh; overflow: auto; }

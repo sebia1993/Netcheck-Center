@@ -99,6 +99,8 @@
 
   const historicalRun = () => !!(S.run && (S.viewing || (S.latestId && S.run.id !== S.latestId)));
   const reportReady = id => !!id && S.run?.id === id && !S.runSelection && !S.runError && !S.failCount;
+  const canExport = id => reportReady(id) && !S.manualCheck && !S.loadingCheck;
+  const reportState = () => S.failCount ? "offline" : canExport(S.run?.id) ? "ready" : "locked";
   const sameEndpoint = (a, b) => !!a && !!b && ["host", "role", "port", "protocol", "platform"].every(
     key => a[key] == null || b[key] == null || a[key] === b[key]);
   function devicesOrdered(snapshot = historicalRun()) {
@@ -977,7 +979,13 @@
       if ($("#recheckText").textContent !== label) $("#recheckText").textContent = label;
     }
     const excel = $("#excelBtn");
-    excel.disabled = !reportReady(S.run?.id) || !!S.manualCheck || !!S.loadingCheck;
+    excel.disabled = !canExport(S.run?.id);
+    // A failed state poll only refreshes the bar. Keep already-open report
+    // actions (including direct remote download links) in sync with Excel.
+    if (S.tab === "history" && !S.historyVrrp) {
+      const actions = $("#historyRuns [data-report-state]");
+      if (actions && actions.dataset.reportState !== reportState()) renderHistory();
+    }
     $("#excelLabel").textContent = S.run ? `${historicalRun() ? full(S.run.started) : hm(S.run.started)} 엑셀 ${REMOTE ? "다운로드" : "열기"}` : "엑셀 보고서";
     excel.title = S.run ? `${full(S.run.started)} 점검 #${S.run.id} 엑셀 보고서` : "점검 완료 후 보고서를 열 수 있습니다.";
     $("#runLabel").textContent = e.running ? "점검 중" : needsSetup ? "계정 입력하기" : !S.latestId && active ? `${active}대 점검 시작` : "지금 점검";
@@ -1033,7 +1041,7 @@
 
   async function openExcel(id) {
     if (!S.run && !id) { toast("점검 기록이 없습니다. 먼저 ‘지금 점검’을 누르세요."); return; }
-    if (!reportReady(id) || S.manualCheck || S.loadingCheck) return;
+    if (!canExport(id)) return;
     if (REMOTE) { location.href = `/report.xlsx?id=${id || S.run.id}&t=${encodeURIComponent(window.NC_TOKEN)}`; return; }
     toast("엑셀 보고서를 만드는 중…");
     try {
@@ -1995,16 +2003,20 @@
     const a = S.archive;
     const values = a?.draft || a;
     const list = (a?.runs || []).map(r => `<button type="button" class="btn small" data-older-run="${r.id}"
-      aria-pressed="${r.id === S.run?.id}">회차 #${r.id} · ${full(r.started)} · ${r.trigger === "device-recheck" ? "단독 1대" : "전체"} · ${LV[r.overall]}</button>`).join("");
+      aria-pressed="${r.id === S.run?.id}">${r.inGrid ? "최근 표 · " : ""}회차 #${r.id} 보기 · ${full(r.started)} · ${r.trigger === "device-recheck" ? "단독 1대" : "전체"} · ${LV[r.overall]}</button>`).join("");
+    const filtered = a?.day || a?.run;
+    const message = filtered
+      ? (list ? "검색 결과에서 회차를 선택하면 보고서 대상이 바뀝니다." : "조건에 맞는 점검이 없습니다. 날짜와 회차 번호를 확인하세요.")
+      : (list ? "최근 표에 없는 점검입니다. 회차를 선택하면 보고서 대상이 바뀝니다." : "최근 표 외에 보관된 점검이 없습니다.");
     return `<p><button class="btn small" data-find-history aria-expanded="${!!a}">${a ? "이전 점검 접기" : "이전 점검 찾기"}</button></p>${a ? `
+      <p class="note">날짜나 회차 번호를 입력하면 최근 표를 포함한 전체 이력에서 찾습니다.</p>
       <form class="archive-search" data-search-history>
         <label>점검 날짜<input type="date" class="input" name="day" value="${esc(values.day)}"></label>
         <label>회차 번호<input type="text" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="19" class="input" name="run" value="${esc(values.run)}" placeholder="예) 105"></label>
-        <button class="btn small primary" ${a.loading ? "disabled" : ""}>검색</button>
+        <button class="btn small primary" type="submit">검색</button>
         <button class="btn small" type="button" data-clear-search>전체 보기</button>
       </form>
-      <p class="note" role="status">${a.loading ? "찾는 중…" : a.error ? "이전 점검을 불러오지 못했습니다. 다시 검색하세요." :
-        list ? "최근 표에 없는 점검입니다. 회차를 선택하면 보고서 대상이 바뀝니다." : "최근 표 외에 조건에 맞는 점검이 없습니다."}</p>
+      <p class="note" role="status">${a.loading ? "찾는 중…" : a.error ? "이전 점검을 불러오지 못했습니다. 다시 검색하세요." : message}</p>
       <div class="older-runs">${list}${a.more ? `<button type="button" class="btn small" data-more-history ${a.loading ? "disabled" : ""}>이전 점검 더 보기</button>` : ""}</div>` : ""}`;
   }
 
@@ -2015,7 +2027,8 @@
     renderHistory();
     // At most 48 runs are already visible. Read one extra unseen record
     // for paging, even if the machine clock changed between two runs.
-    const params = new URLSearchParams({limit: String(49 + recent.size)});
+    const filtered = !!(day || run);
+    const params = new URLSearchParams({limit: String(49 + (filtered ? 0 : recent.size))});
     if (more) params.set("before", String(prior[prior.length - 1].id));
     if (day) {
       const start = new Date(day + "T00:00:00");
@@ -2026,9 +2039,11 @@
     if (run) params.set("run", run);
     try {
       const runs = await api("/api/runs?" + params);
-      const older = runs.filter(r => !recent.has(r.id));
-      query.runs = prior.concat(older.slice(0,48));
-      query.more = older.length > 48;
+      // Browsing the archive avoids duplicates. A search covers every run,
+      // including those already in the grid, without changing the selection.
+      const matches = filtered ? runs : runs.filter(r => !recent.has(r.id));
+      query.runs = prior.concat(matches.slice(0,48).map(r => ({...r, inGrid:recent.has(r.id)})));
+      query.more = matches.length > 48;
     } catch { query.error = true; }
     query.loading = false;
     if (query !== S.archive || S.tab !== "history" || S.historyVrrp) return;
@@ -2062,6 +2077,15 @@
     return null;
   }
 
+  function historyIdentity(snapshot, current, fallback = "점검 당시 이름 미기록") {
+    const name = snapshot?.name || fallback;
+    const address = snapshot?.host && name !== snapshot.host ? snapshot.host : "";
+    const changed = current && (name !== current.name || snapshot?.host !== current.host);
+    const today = changed ? "현재 · " + current.name + (current.host !== snapshot?.host ? " · " + current.host : "") : "";
+    const title = name + (address ? " · " + address : "") + (today ? " / " + today : "");
+    return {name, address, today, title};
+  }
+
   function bindHistoryGrid(el, columns, prior) {
     const scroll = $(".history-scroll", el);
     if (!scroll || !columns) return;
@@ -2075,6 +2099,27 @@
     if (!entry) return;
     const preview = $(".history-preview span", el);
     let highlighted = [];
+    // Fetch only the inspected identity, never the full run or its raw outputs.
+    // The cell retains its resolved label for the life of this rendered grid.
+    async function loadIdentity(cell) {
+      const {run, historyId, historyDetail} = cell.dataset;
+      if (!historyDetail || cell.dataset.loading) return;
+      cell.dataset.loading = "1";
+      const current = S.st.config.devices.find(d => d.id === historyId);
+      let who;
+      try {
+        const saved = await api(`/api/trends?run=${run}&device=${encodeURIComponent(historyId)}&identity=1`);
+        who = historyIdentity(saved, current).title;
+        delete cell.dataset.historyDetail;
+      } catch {
+        who = historyIdentity(null, current, "점검 당시 이름 확인 불가").title;
+      } finally {
+        delete cell.dataset.loading;
+      }
+      if (!cell.isConnected) return;
+      cell.setAttribute("aria-label", who + historyDetail);
+      if (highlighted[0] === cell) preview.textContent = cell.getAttribute("aria-label");
+    }
     function inspect(cell) {
       const i = cells.indexOf(cell);
       if (i < 0) return;
@@ -2082,6 +2127,7 @@
       highlighted = [cell, times[i % columns], rows[Math.floor(i / columns)]];
       highlighted.forEach(n => n.classList.add("inspecting"));
       preview.textContent = cell.getAttribute("aria-label");
+      if (cell.dataset.historyDetail) void loadIdentity(cell);
     }
     // Handlers belong to this rendered grid. Preview never fetches a run or
     // changes the report target. Only native button activation can do that.
@@ -2150,7 +2196,7 @@
       return void findHistory(recent, S.archive.day, S.archive.run, false, true);
     S.historyExpiry = runs.length ? Math.min(...runs.map(([, t]) => t)) + 48 * 3600 : null;
     const curId = S.run?.id;
-    const locked = !reportReady(curId);
+    const locked = !canExport(curId);
     let grid = "";
     if (S.auxFailed?.trends) {
       grid = '<div class="empty" role="alert"><b>점검 이력을 불러오지 못했습니다.</b><button class="btn small" data-retry-history>이력 다시 불러오기</button></div>';
@@ -2172,26 +2218,23 @@
         const map = new Map((S.trends[d.id] || []).map((p) => [p.run, p]));
         const snapshot = S.run?.devices?.[d.id];
         const current = S.st.config.devices.find(device => device.id === d.id);
-        const selected = snapshot || current || d;
-        const changed = snapshot && current && (snapshot.name !== current.name || snapshot.host !== current.host);
-        const address = selected.host && selected.name !== selected.host ? selected.host : "";
-        const identity = address ? selected.name + " · " + address : selected.name;
-        const today = changed ? "현재 · " + current.name + (current.host !== snapshot.host ? " · " + current.host : "") : "";
-        const title = identity + (today ? " / " + today : "");
-        grid += `<div class="lab${changed ? " renamed" : ""}" title="${esc(title)}">${esc(selected.name)}${changed ?
+        const {name, address, today, title} = historyIdentity(snapshot || current || d, current);
+        grid += `<div class="lab${today ? " renamed" : ""}" title="${esc(title)}">${esc(name)}${today ?
           `<small>${esc(address)}</small><small>${esc(today)}</small>` : ""}</div>`;
         runs.forEach(([rid, t]) => {
           const p = map.get(rid); const st = p ? p.status : "";
           const absent = singles.has(rid) ? "대상 아님" : "기록 없음";
           const cpu = p ? " / " + historyMetric(p,"cpu","CPU") : "";
           const mem = p ? " / " + historyMetric(p,"mem","메모리") : "";
-          const who = rid === curId ? title : changed ? `선택 회차 #${curId} 기준 ${title}` : identity;
-          const label = `${esc(who)} · 회차 #${rid} · ${full(t)} · ${singles.has(rid) ? "단독 재점검 · " : ""}${p ? LV[st] : absent}${cpu}${mem}`;
+          const lookup = p && (rid !== curId || !snapshot);
+          const who = lookup ? historyIdentity(null, current, "점검 당시 이름 확인 전").title : title;
+          const detail = ` · 회차 #${rid} · ${full(t)} · ${singles.has(rid) ? "단독 재점검 · " : ""}${p ? LV[st] : absent}${cpu}${mem}`;
+          const label = esc(who + detail);
           if (!p) {
             grid += `<button class="cell" disabled aria-label="${label}" title="${label}">${singles.has(rid) ? absent : "–"}</button>`;
             return;
           }
-          grid += `<button type="button" class="cell ${st} ${rid === curId ? "sel" : ""}" data-run="${rid}" data-history-id="${esc(d.id)}" tabindex="-1" aria-pressed="${rid === curId}" aria-label="${label}">${marks[st] || "–"}</button>`;
+          grid += `<button type="button" class="cell ${st} ${rid === curId ? "sel" : ""}" data-run="${rid}" data-history-id="${esc(d.id)}" ${lookup ? `data-history-detail="${esc(detail)}"` : ""} tabindex="-1" aria-pressed="${rid === curId}" aria-label="${label}">${marks[st] || "–"}</button>`;
         });
       });
       grid += `</div></div>`;
@@ -2205,8 +2248,9 @@
     const prior = active && {...active.dataset, top:active.closest(".history-scroll").scrollTop};
     el.innerHTML = `<div class="hist-wrap"><div class="heat"><div class="group-head" style="margin-bottom:12px"><h2>최근 48시간 · 최대 48회</h2>${runs.length && !S.auxFailed?.trends ? '<span class="hint" id="historyGuide">마우스나 방향키로 미리보기 · 클릭 또는 Enter로 보고서 대상 변경</span>' : ""}</div>
       ${S.run ? `<p class="report-run" role="status">보고서 대상 <b>회차 #${S.run.id} · ${full(S.run.started)}</b> · ${S.run.trigger === "device-recheck" ? "장비 1대 단독 재점검" : historicalRun() ? "과거 결과" : "최신 결과 · 전체 점검"}</p>` : ""}
-      <div class="actions" style="justify-content:flex-start">${S.run && !REMOTE ? '<button class="btn small" data-reports>보고서 폴더 열기</button>' : ""}${S.run ? (locked
-        ? `<button class="btn small" disabled>이 회차 보고서 열기</button><button class="btn small" disabled>${DESKTOP ? "보고서 파일로 저장" : "보고서 HTML 저장"}</button>`
+      ${S.run && S.failCount ? '<p class="note" role="status">연결 확인 중입니다. 연결되면 보고서를 다시 열거나 저장할 수 있습니다.</p>' : ""}
+      <div class="actions" data-report-state="${reportState()}" style="justify-content:flex-start">${S.run && !REMOTE ? `<button class="btn small" data-reports ${locked ? "disabled" : ""}>보고서 폴더 열기</button>` : ""}${S.run ? (locked
+        ? `<button class="btn small" ${LOCAL ? 'data-local-report="open"' : ""} disabled>이 회차 보고서 열기</button><button class="btn small" ${LOCAL ? 'data-local-report="save"' : ""} disabled>${DESKTOP ? "보고서 파일로 저장" : "보고서 HTML 저장"}</button>`
         : DESKTOP ? `<button class="btn small" data-report="open">이 회차 보고서 열기</button><button class="btn small" data-report="save">보고서 파일로 저장</button>`
         : LOCAL ? '<button class="btn small" data-local-report="open">이 회차 보고서 열기</button><button class="btn small" data-local-report="save">보고서 HTML 저장</button>'
         : `<a class="btn small" href="/report?id=${S.run.id}&t=${encodeURIComponent(window.NC_TOKEN)}" target="_blank" rel="noopener">이 회차 보고서 열기</a>
@@ -2232,6 +2276,7 @@
     search?.addEventListener("submit", e => {
       e.preventDefault();
       const fields = new FormData(e.target);
+      if (S.archive?.loading && fields.get("day") === S.archive.day && fields.get("run") === S.archive.run) return;
       findHistory(recent, fields.get("day"), fields.get("run"));
     });
     $("[data-clear-search]", el)?.addEventListener("click", () => findHistory(recent));
@@ -2245,17 +2290,21 @@
       await Promise.all([S.auxFailed?.trends && loadTrends(), S.auxFailed?.events && loadEvents()]);
       if (S.tab === "history" && !S.historyVrrp) renderHistory();
     }));
-    $("[data-reports]", el)?.addEventListener("click", async () => { try { const r = await api("/api/open_reports", {}); toast(`보고서 폴더: ${r.path}`); } catch (e) { toast(e.message); } });
+    $("[data-reports]", el)?.addEventListener("click", async () => {
+      if (!canExport(curId)) return;
+      try { const r = await api("/api/open_reports", {}); toast(`보고서 폴더: ${r.path}`); }
+      catch (e) { toast(e.message); }
+    });
     $$('a[href^="/report?"]', el).forEach(a => a.addEventListener("click", event => {
-      if (!reportReady(curId)) event.preventDefault();
+      if (!canExport(curId)) event.preventDefault();
     }));
     $$("[data-local-report]", el).forEach(b => b.addEventListener("click", async () => {
-      if (!reportReady(curId)) return;
+      if (!canExport(curId)) return;
       try { await LOCAL.report(curId, b.dataset.localReport === "save"); }
       catch (error) { toast(error.message); }
     }));
     $$("[data-report]", el).forEach((b) => b.addEventListener("click", async () => {
-      if (!reportReady(curId)) return;
+      if (!canExport(curId)) return;
       const api = pv(); if (!api) { toast("잠시 후 다시 눌러 주세요."); return; }
       try {
         const r = b.dataset.report === "open" ? await api.open_report(S.run.id) : await api.save_report(S.run.id);
@@ -2379,7 +2428,7 @@
     const pick = await choose(`점검 #${runId} · ${title}\n\n${lines.join("\n\n")}`, [
       { label: adminRecheckLabel(deviceCommand), value: "recheck", primary: true },
       { label: deviceCommand ? "초기화만" : "갱신만", value: "only" },
-      { label: "취소", value: null, ghost: true },
+      { label: "취소", value: null, ghost: true, initial: true },
     ]);
     if (!pick) return null;
     if (!canClearAdmin(runId)) throw new Error(changed);
@@ -2601,6 +2650,7 @@ ${lines.join("\n\n")}`,[
     renderBulk();
     if (S.bulk) return;
     const el = $("#adminList");
+    const focusedClear = el.querySelector?.("[data-clear]:focus");
     const coverage = S.run?.admin_overview;
     const verified = coverage?.complete > 0 && !Object.keys(coverage.gaps).length;
     const items = adminItems();
@@ -2634,7 +2684,7 @@ ${lines.join("\n\n")}`,[
       } else if (writable) {
         const title = cmd ? "장비에서 실행: " + cmd.replace("{target}", it.target)
           : "장비에 초기화 명령을 보내지 않고 앱의 비교 기준만 갱신합니다.";
-        control = `<button class="btn small" data-clear="${i}" title="${esc(title)}">${cmd ? "장비 카운터 초기화" : "앱 비교 기준 갱신"}</button>`;
+        control = `<button class="btn small" data-clear="${i}" data-clear-run="${runId}" title="${esc(title)}">${cmd ? "장비 카운터 초기화" : "앱 비교 기준 갱신"}</button>`;
       }
       return `<tr class="${it.level}">
         <td><span class="badge ${it.level}">${LV[it.level] || it.level}</span></td>
@@ -2671,13 +2721,25 @@ ${lines.join("\n\n")}`,[
     $("#adminRecheck", el)?.addEventListener("click", () => {
       if (canClearAdmin(runId)) startManualCheck(false);
     });
+    // Polling redraws the table. A row index is only valid in its original run.
+    const restoreClearFocus = source => {
+      if (S.tab !== "admin") return;
+      const {clear, clearRun} = source.dataset;
+      const current = $(`[data-clear="${clear}"][data-clear-run="${clearRun}"]`, el);
+      (current || $("#adminRecheck", el) || $('.tabs [data-tab="admin"]'))?.focus();
+    };
+    if (focusedClear) restoreClearFocus(focusedClear);
     $$("[data-clear]", el).forEach((b) => b.addEventListener("click", async () => {
       const it = items[Number(b.dataset.clear)];
       b.disabled = true;
       try {
         const selected = {device: it.dev.id, key: it.check.key, target: it.target};
         const approved = await confirmAdminClear("/api/admin/clear", selected, runId);
-        if (!approved) return;
+        if (!approved) {
+          b.disabled = false;
+          restoreClearFocus(b);
+          return;
+        }
         const {result: r, recheck} = approved;
         const action = r.device_command ? "장비 카운터를 초기화했습니다." : "앱 비교 기준만 갱신했습니다.";
         const next = !recheck ? "다음 점검에서 반영됩니다." : r.recheck ? "재점검을 시작했습니다." : "재점검을 시작하지 못했습니다.";
@@ -2709,16 +2771,30 @@ ${lines.join("\n\n")}`,[
   // 버튼 여러 개 고르는 확인 창(브라우저 confirm은 예/아니요 두 개뿐이라 직접 그림)
   function choose(message, buttons) {
     return new Promise((resolve) => {
-      const wrap = document.createElement("div");
+      const wrap = document.createElement("dialog");
       wrap.className = "choose-wrap";
-      wrap.innerHTML = `<div class="choose" role="dialog" aria-modal="true"><div class="choose-msg">${esc(message)}</div>
+      wrap.setAttribute("aria-label", message.split("\n", 1)[0]);
+      wrap.innerHTML = `<div class="choose"><div class="choose-msg">${esc(message)}</div>
         <div class="choose-btns">${buttons.map((b, i) => `<button class="btn ${b.primary ? "primary" : b.ghost ? "ghost" : ""}" data-i="${i}">${esc(b.label)}</button>`).join("")}</div></div>`;
-      const done = (v) => { wrap.remove(); document.removeEventListener("keydown", onKey); resolve(v); };
-      const onKey = (ev) => { if (ev.key === "Escape") done(null); };
+      const done = (v) => { wrap.close(); wrap.remove(); resolve(v); };
+      const controls = $$("[data-i]", wrap);
+      const initial = buttons.findIndex(b => b.initial);
+      (controls[initial] || wrap.querySelector(".btn.primary") || controls[0]).autofocus = true;
+      wrap.addEventListener("cancel", ev => { ev.preventDefault(); done(null); });
+      wrap.addEventListener("keydown", ev => {
+        if (ev.key !== "Tab") return;
+        const first = wrap.querySelector(".choose-msg[tabindex]") || controls[0];
+        const last = controls.at(-1);
+        if (ev.shiftKey ? ev.target === first : ev.target === last) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first).focus();
+        }
+      });
       wrap.addEventListener("click", (ev) => { const b = ev.target.closest("[data-i]"); if (b) done(buttons[Number(b.dataset.i)].value); else if (ev.target === wrap) done(null); });
-      document.addEventListener("keydown", onKey);
       document.body.appendChild(wrap);
-      wrap.querySelector(".btn.primary")?.focus();
+      wrap.showModal();
+      const body = wrap.querySelector(".choose-msg");
+      if (body.scrollHeight > body.clientHeight) body.tabIndex = 0;
     });
   }
 

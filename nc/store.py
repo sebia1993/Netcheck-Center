@@ -558,6 +558,14 @@ class Store:
             point.pop("run")
         return points
 
+    def history_identity(self, run_id: int, device_id: str) -> dict | None:
+        """Project only the inspected cell's identity, including pre-upgrade snapshots."""
+        rows = self._q("SELECT data FROM device_results WHERE run_id=? AND device_id=?", (run_id, device_id))
+        if not rows:
+            return None
+        saved = json.loads(self._dt(rows[0]["data"]) or "{}")
+        return {key: saved[key] for key in ("name", "host") if isinstance(saved.get(key), str) and saved[key]}
+
     def trends_all(self, since: float) -> dict[str, list]:
         rows = self._q(self.TRENDS_ALL_SQL, (since,))
         return self._trend_points(rows)

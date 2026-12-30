@@ -93,6 +93,39 @@ class SearchRefreshBrowser(LocalFixture):
         self.assertEqual(page.evaluate("window.copiedOutput"), output)
         self.assertEqual(self.errors, [])
 
+    def test_historical_preview_uses_saved_name_without_changing_report_target(self):
+        from playwright.sync_api import expect
+
+        cfg = self.engine.cfg.get()
+        first, current = "교체 전 백본", "신규 백본"
+        cfg["devices"][0]["name"] = first
+        self.engine.cfg.save(cfg)
+        old = self.engine.run_blocking("manual", now=time.time() - 3600)
+        cfg["devices"][0]["name"] = current
+        self.engine.cfg.save(cfg)
+        new = self.engine.run_blocking("auto")
+        page = self.open_page()
+        page.locator('.tabs [data-tab="history"]').click()
+        report = page.locator(".report-run")
+        preview = page.locator(".history-preview")
+        old_cell = page.locator(f'.cell[data-run="{old}"][data-history-id="bb1"]')
+        current_cell = page.locator(f'.cell[data-run="{new}"][data-history-id="bb1"]')
+        expect(report).to_contain_text(f"회차 #{new}")
+        old_cell.hover()
+        expect(preview).to_contain_text(first + " · 192.0.2.1 / 현재 · " + current)
+        expect(report).to_contain_text(f"회차 #{new}")
+        current_cell.focus()
+        expect(preview).not_to_contain_text(first)
+        current_cell.press("ArrowLeft")
+        expect(old_cell).to_be_focused()
+        expect(preview).to_contain_text(first + " · 192.0.2.1 / 현재 · " + current)
+        expect(report).to_contain_text(f"회차 #{new}")
+        old_cell.press("Enter")
+        expect(report).to_contain_text(f"회차 #{old}")
+        expect(page.locator(".history-scroll .lab").first).to_contain_text(first)
+        expect(preview).to_contain_text(first + " · 192.0.2.1 / 현재 · " + current)
+        self.assertEqual(self.errors, [])
+
     def test_archive_preserves_input_selection_and_date_when_new_run_arrives(self):
         from playwright.sync_api import expect
         now = time.time()

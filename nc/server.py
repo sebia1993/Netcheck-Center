@@ -274,6 +274,14 @@ class App:
             raw = st.get_raw(int(q["run"]), q["device"], q["cmd"])
             return (200, raw) if raw else (404, {"error": "원본 출력이 없습니다."})
         if path == "/api/trends":
+            if "identity" in q:
+                if set(q) != {"run", "device", "identity"} or q["identity"] != "1" or not q["device"]:
+                    raise ValueError("점검 회차와 장비를 확인하세요.")
+                run_id = int(q["run"])
+                if not 0 < run_id < 2**63:
+                    raise ValueError("점검 회차를 확인하세요.")
+                data = st.history_identity(run_id, q["device"])
+                return (200, data) if data is not None else (404, {"error": "장비 기록이 없습니다."})
             hours = float(q.get("hours", 24))
             if not math.isfinite(hours) or hours <= 0:
                 raise ValueError("추이 조회 시간은 유한한 양수여야 합니다.")

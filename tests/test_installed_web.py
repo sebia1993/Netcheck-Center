@@ -140,6 +140,48 @@ class LocalAPI(LocalFixture):
 
 @unittest.skipUnless(BROWSER_SELECTED, "Select a local Chromium browser or Edge")
 class LocalBrowser(LocalFixture):
+    def test_offline_reports_wait_for_reconnection_and_keep_selected_run(self):
+        from playwright.sync_api import sync_playwright, expect
+        from tests.product_browser import acceptance_screen
+
+        old = self.engine.run_blocking("manual")
+        latest = self.engine.run_blocking("auto")
+        self.assertNotEqual(old, latest)
+        pw = self.enterContext(sync_playwright())
+        browser = self.enterContext(pw.chromium.launch(**launch_options()))
+        page = browser.new_page(viewport={"width": 1280, "height": 950}, reduced_motion="reduce")
+        requests = []
+        page.on("request", lambda r: requests.append(urlsplit(r.url).query)
+                if urlsplit(r.url).path in ("/report", "/api/open_reports", "/api/excel_open") else None)
+        page.goto(f"{self.origin}/#ticket={self.session.issue()}&window=1234567890abcdef")
+        page.locator('[data-tab="history"]').click()
+        page.locator(f'.cell[data-run="{old}"][data-history-id="bb1"]').click()
+        selection = page.locator(".report-run")
+        expect(selection).to_contain_text(f"회차 #{old} ·")
+        actions = [page.locator(selector) for selector in
+                   ("#excelBtn", "[data-reports]", "[data-local-report=open]", "[data-local-report=save]")]
+        page.route("**/api/state", lambda route: route.abort())
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        for action in actions:
+            expect(action).to_be_disabled(timeout=2500)
+            action.evaluate("button => button.click()")
+        expect(page.locator("#historyRuns")).to_contain_text("연결되면 보고서를 다시 열거나 저장할 수 있습니다")
+        expect(selection).to_contain_text(f"회차 #{old} ·")
+        self.assertEqual(requests, [])
+        selection.evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
+        acceptance_screen(page, "history-reports-offline.png")
+        page.unroute("**/api/state")
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        for action in actions:
+            expect(action).to_be_enabled()
+        expect(selection).to_contain_text(f"회차 #{old} ·")
+        expect(page.locator("#historyRuns")).not_to_contain_text("연결되면 보고서")
+        with page.expect_download() as download:
+            actions[-1].click()
+        self.assertTrue(download.value.suggested_filename.endswith(".html"))
+        self.assertGreater(download.value.path().stat().st_size, 100)
+        self.assertEqual(requests, [f"id={old}&download=1"])
+
     def test_stale_window_cannot_remove_a_replaced_shared_account(self):
         from playwright.sync_api import sync_playwright, expect
         from nc.credentials import Credential

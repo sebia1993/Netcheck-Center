@@ -123,6 +123,39 @@ class BulkJourney(unittest.TestCase):
     def test_individual_history_error_survives_reload(self):
         self._individual_reset_and_reload(True)
 
+    def test_individual_keyboard_cancel_survives_admin_poll_and_never_dispatches(self):
+        from nc.demo import DEMO_CONFIG
+        from playwright.sync_api import expect
+
+        cfg = self.engine.cfg.get()
+        cfg["devices"] = [d.copy() for d in DEMO_CONFIG["devices"] if d["id"] == "bb2"]
+        self.engine.cfg.save(cfg)
+        self.world.index = 19
+        self.engine.run_blocking("manual", now=time.time()-60)
+        self.engine.run_blocking("manual", now=time.time()-30)
+        page = self._open()
+        opener = page.locator("#adminList [data-clear]").first
+        opener.press("Enter")
+        modal = page.locator(".choose-wrap")
+        cancel = modal.get_by_role("button", name="취소")
+        expect(cancel).to_be_focused()
+        for keys, text in (("Tab", "초기화 후 활성 1대 재점검"), ("Shift+Tab", "취소"),
+                           ("Shift+Tab", "초기화만"), ("Tab", "취소")):
+            page.keyboard.press(keys)
+            expect(modal.get_by_role("button", name=text, exact=True)).to_be_focused()
+        old = opener.element_handle()
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_function("button => !button.isConnected", arg=old)
+        expect(cancel).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(modal).to_have_count(0)
+        expect(opener).to_be_focused()
+        opener.press("Enter")
+        expect(cancel).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(opener).to_be_focused()
+        self.assertEqual(self.commands, [])
+
     def _bulk_reset_and_reload(self, timeout):
         from nc.demo import DEMO_CONFIG
         from playwright.sync_api import expect

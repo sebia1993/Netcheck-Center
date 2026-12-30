@@ -263,6 +263,37 @@ class InspectionJourney(unittest.TestCase):
             self.assertIn(label, book["점검 결과"]["A1"].value)
             book.close()
 
+    def test_search_includes_recent_matches_without_changing_report_until_chosen(self):
+        from playwright.sync_api import expect, sync_playwright
+        old = self.engine.run_blocking("manual", now=time.time() - 3600)
+        current = self.engine.run_blocking("auto")
+        with sync_playwright() as pw, pw.chromium.launch(**launch_options()) as browser:
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(self._origin(False))
+            page.locator('[data-tab="history"]').click()
+            page.locator(f'.cell[data-run="{old}"]').first.click()
+            report = page.locator(".report-run")
+            expect(report).to_contain_text(f"회차 #{old} ·")
+            page.locator("[data-find-history]").click()
+            number = page.locator('[data-search-history] input[name="run"]')
+            number.fill(str(current))
+            number.press("Enter")
+            match = page.locator(f'[data-older-run="{current}"]')
+            expect(match).to_contain_text("최근 표")
+            expect(report).to_contain_text(f"회차 #{old} ·")
+            match.press("Enter")
+            expect(report).to_contain_text(f"회차 #{current} ·")
+            number.fill(str(current + 10))
+            number.press("Enter")
+            expect(page.locator(".heat")).to_contain_text("조건에 맞는 점검이 없습니다")
+            expect(match).to_have_count(0)
+            expect(report).to_contain_text(f"회차 #{current} ·")
+            number.fill(str(current))
+            page.locator('[data-search-history] input[name="day"]').fill("2001-01-01")
+            number.press("Enter")
+            expect(page.locator(".heat")).to_contain_text("조건에 맞는 점검이 없습니다")
+            expect(match).to_have_count(0)
+
     def test_old_history_is_distinct_from_empty_and_failed_queries(self):
         from playwright.sync_api import expect, sync_playwright
         from tests.product_browser import acceptance_screen
