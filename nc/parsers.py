@@ -864,24 +864,38 @@ def parse_membership(text: str) -> list[dict[str, Any]]:
 
 
 def parse_load_distribution(text: str) -> dict[str, Any]:
-    rows: dict[str, dict[str, int]] = {}
+    rows: dict[str, dict[str, int | None]] = {}
     total = None
+    columns = None
+    cell = r"(?:[\d,]+|[-–—]+|N/A|UNKNOWN)"
+    pattern = re.compile(rf"(?<![\d.])((?:\d{{1,3}}\.){{3}}\d{{1,3}})\s+({cell})(?:\s+({cell}))?\s*$", re.I)
     for line in clean(text).split("\n"):
+        header = re.search(r"(Active[ -]+Clients)\s+(Standby[ -]+Clients)", line, re.I)
+        if header:
+            columns = header.start(1), header.start(2)
+            continue
         tm = re.search(r"Total\s*:?\s*Active[\s-]*Clients\s*[:=]?\s*([\d,]+)", line, re.I)
         if tm:
             total = to_int(tm.group(1))
             continue
-        m = re.search(r"((?:\d{1,3}\.){3}\d{1,3})\s+([\d,]+)\s+([\d,]+)\s*$", line)
-        if m and valid_ip(m.group(1)):
-            a, s = to_int(m.group(2)), to_int(m.group(3))
-            if a is not None and s is not None:
-                rows[m.group(1)] = {"active": a, "standby": s}
-    computed = sum(r["active"] for r in rows.values())
+        m = pattern.search(line)
+        if not m or not valid_ip(m.group(1)):
+            continue
+        a, s = to_int(m.group(2)), to_int(m.group(3))
+        if m.group(3) is None:
+            # A single value has no identifiable role without column positions.
+            if not columns or m.start(2) < columns[0]:
+                continue
+            if m.start(2) >= columns[1]:
+                a, s = None, a
+        rows[m.group(1)] = {"active": a, "standby": s}
+    known = [r["active"] for r in rows.values() if r["active"] is not None]
+    computed = sum(known)
     # Unlisted peers can make the reported total larger, never smaller.
     if total is not None and total < computed:
         return {"rows": rows, "total_active": None, "reported_total": total,
                 "active_mismatch": {"reported": total, "sum": computed}}
-    return {"rows": rows, "total_active": total if total is not None else computed,
+    return {"rows": rows, "total_active": total if total is not None else computed if rows and len(known) == len(rows) else None,
             "reported_total": total}
 
 

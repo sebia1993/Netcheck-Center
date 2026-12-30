@@ -149,14 +149,27 @@ class BulkResultTests(TestCase):
             devices.append(dict(devices[0], id=name, name=name, role=role, enabled=name != "paused"))
             if name != "missing":
                 self.fake.run["devices"][name] = {"connected": name != "offline"}
-        status, result = self.app.handle_post(self.path, self.approve())
+        request = self.approve()
+        self.assertEqual([(d["name"], d["reason"]) for d in request["review"]["exclusions"]],
+                         [("offline", "접속 실패"), ("missing", "점검 결과 없음"), ("unconfigured", "초기화 명령 미설정")])
+        self.app.engine.driver.open.assert_not_called()
+        status, result = self.app.handle_post(self.path, request)
         self.assertEqual(status, 200)
         self.assertFalse(result["ok"])
         self.assertTrue(result["error"])
         self.assertEqual(result["skipped"], ["offline", "missing", "unconfigured"])
+        self.assertEqual(result["exclusions"], request["review"]["exclusions"])
         self.assertEqual(result["errors"], [])
         self.assertEqual(result["commands"], 1)
         self.assertEqual(len(self.session.commands), 1)
+
+    def test_exclusion_changed_after_review_requires_a_new_approval(self):
+        devices = self.app.engine.cfg.data["devices"]
+        devices.append(dict(devices[0], id="offline", name="offline"))
+        request = self.approve()
+        devices[-1]["name"] = "another name"
+        self.assertEqual(self.app.handle_post(self.path, request)[0], 409)
+        self.app.engine.driver.open.assert_not_called()
 
     def test_no_eligible_devices_discloses_exclusions_without_dispatch(self):
         self.fake.run["devices"]["bb"]["connected"] = False

@@ -164,6 +164,24 @@ class BulkJourney(unittest.TestCase):
     def test_bulk_success_survives_reload(self):
         self._bulk_reset_and_reload(False)
 
+    def test_preview_lists_disconnected_device_before_any_reset(self):
+        from nc.demo import DEMO_CONFIG
+        from playwright.sync_api import expect
+        config = self.engine.cfg.get()
+        config["devices"] = [d.copy() for d in DEMO_CONFIG["devices"] if d["id"] in ("bb1", "wlc1", "wlc2")]
+        self.engine.cfg.save(config)
+        self.world.index = 14
+        self.engine.run_blocking("manual", now=time.time() - 30)
+        page = self._open()
+        page.locator("#adminClearAll").click()
+        panel = page.locator("#bulkPanel")
+        expect(panel).to_contain_text("초기화 2대 · 명령 3건")
+        expect(panel).to_contain_text("제외 1대")
+        expect(panel).to_contain_text("WLC-IN-02 · 접속 실패")
+        expect(panel.locator("#bulkRecheckLabel")).to_contain_text("활성 3대 재점검")
+        expect(panel.locator("#bulkExecute")).to_be_enabled()
+        self.assertEqual(self.commands, [])
+
     def _preview(self):
         from playwright.sync_api import expect
 

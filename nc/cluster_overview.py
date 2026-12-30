@@ -82,8 +82,9 @@ def report_members(run: dict, overview: dict) -> list[dict]:
         state = m.get("state") or ("연결 상태 미제공" if m.get("state_unreported") else "확인 불가")
         if m.get("role"):
             state += f" ({m['role']})"
+        missing = "미수집" if m.get("partial_load") else "확인 불가"
         rows.append({**m, "standalone": m.get("cluster", "") in overview["standalone"],
                      "mm_status": m.get("mm_status") or mm_labels.get(m.get("mm_coverage"), "확인 불가"), "state": state,
-                     "active": m["active"] if _count(m.get("active")) else "확인 불가",
-                     "standby": m["standby"] if _count(m.get("standby")) else "확인 불가"})
+                     "active": m["active"] if _count(m.get("active")) else missing,
+                     "standby": m["standby"] if _count(m.get("standby")) else missing})
     return rows

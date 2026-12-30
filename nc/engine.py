@@ -2435,8 +2435,10 @@ class Engine:
                 "error": "점검 회차 또는 지우기 대상이 변경되었습니다. 최신 점검 결과에서 다시 확인하세요."}
 
     def _check_admin_review(self, run: dict, run_id: int | None, devices: list[dict],
-                            preview: bool, review: dict | None) -> dict | None:
+                            preview: bool, review: dict | None, *, exclusions=None) -> dict | None:
         scope = {"run_id": run["id"], "devices": devices}
+        if exclusions:
+            scope["exclusions"] = exclusions
         for device in devices:
             # Netmiko selects transport from the driver type, even with an explicit TCP port.
             dtype = device["device_type"] or ""
@@ -2723,11 +2725,17 @@ class Engine:
         blocked = []
         plan: dict[str, tuple[dict, list[tuple[str, str]]]] = {}
         skipped: list[str] = []
+        exclusions = []
+
+        def exclude(device, reason, *, partial=False):
+            exclusions.append({"id": device["id"], "name": device["name"], "reason": reason, "partial": partial})
+
         for d in cfg["devices"]:
             res = results.get(d["id"])
             if not d.get("enabled", True) or d["role"] not in ("BB", "WLC"):
                 continue
             if not res or not res.get("connected"):
+                exclude(d, "접속 실패" if res else "점검 결과 없음")
                 skipped.append(d["name"])
                 continue
             cmds: list[tuple[str, str]] = []
@@ -2741,11 +2749,14 @@ class Engine:
                     cmds.append(("crc", cmd))
             excluded = [self.ADMIN_KEYS[k] for k, _ in cmds if (d["id"], k) in reserved]
             if excluded:
-                blocked.append(f"{d['name']} ({d['id']}) · {', '.join(excluded)} · 이미 처리했거나 결과 미확인, 재점검 필요")
+                reason = f"{', '.join(excluded)} · 이미 처리했거나 결과 미확인, 재점검 필요"
+                blocked.append(f"{d['name']} ({d['id']}) · {reason}")
                 cmds = [(k, cmd) for k, cmd in cmds if (d["id"], k) not in reserved]
+                exclude(d, reason, partial=bool(cmds))
             if cmds:
                 plan[d["id"]] = (d, cmds)
             elif not excluded:
+                exclude(d, "초기화 명령 미설정")
                 skipped.append(d["name"])
         skipped.extend(blocked)
         if blocked and not plan:
@@ -2754,16 +2765,17 @@ class Engine:
         if not plan:
             if review is not None:
                 return self._admin_conflict()
-            return {"ok": False, "error": "초기화할 장비가 없습니다. 최근 점검 결과와 초기화 명령을 확인하세요.",
+            reasons = " / ".join(f"{row['name']} · {row['reason']}" for row in exclusions)
+            return {"ok": False, "error": "초기화할 장비가 없습니다. " + (reasons or "최근 점검 결과와 초기화 명령을 확인하세요."),
                     "devices": 0, "controllers": 0, "backbones": 0, "commands": 0, "cleared": [],
                     "skipped": skipped, "errors": [], "uncertain": False}
 
         devices = [self._admin_device_scope(dev, [cmd for _, cmd in cmds]) for dev, cmds in plan.values()]
-        check = self._check_admin_review(run, run_id, devices, preview, review)
+        check = self._check_admin_review(run, run_id, devices, preview, review, exclusions=exclusions)
         if check is not None:
-            if blocked:
+            if skipped:
                 check["skipped"] = skipped
-                if check.get("conflict"):
+                if blocked and check.get("conflict"):
                     check["error"] += " 일괄 초기화 제외 · " + " / ".join(blocked)
             return check
 
@@ -2829,7 +2841,7 @@ class Engine:
         errors = [f"{p['name']}: {'; '.join(p['errors'])}" for p in parts if p["errors"]]
         messages = errors[:4]
         if skipped:
-            messages.append(f"초기화 대상에서 {len(skipped)}대 제외")
+            messages.append(f"전체 또는 일부 명령 제외 {len(exclusions)}대")
         commands = sum(len(p["ran"]) for p in parts)
         result = {
             "ok": not errors and not skipped, "devices": len(parts),
@@ -2839,7 +2851,7 @@ class Engine:
             "commands": commands,
             "cleared": [{"device": p["device"], "keys": list(dict.fromkeys(p["done"]))}
                         for p in parts if p["done"]],
-            "skipped": skipped, "errors": errors, "error": "; ".join(messages),
+            "skipped": skipped, "exclusions": exclusions, "errors": errors, "error": "; ".join(messages),
         }
         if any(p.get("claim_failed") for p in parts):
             result["claim_failed"] = True

@@ -870,14 +870,19 @@ def eval_controller_extras(dc: DeviceCollection, metrics: dict, checks: list, si
             ld = P.parse_load_distribution(r.output)
             rows = ld["rows"]
             if rows:
+                count = (f"{sum(v['active'] for v in rows.values())}대"
+                         if all(v["active"] is not None for v in rows.values()) else "확인 불가")
                 checks.append(check("ap_load", "AP 분배", "info",
-                                    f"Active AP 합계 {sum(v['active'] for v in rows.values())}대 · 컨트롤러 {len(rows)}대",
-                                    [f"{ip}: Active {v['active']} / Standby {v['standby']}" for ip, v in rows.items()], r))
+                                    f"Active AP 합계 {count} · 컨트롤러 {len(rows)}대",
+                                    [f"{ip}: Active {_load_value(v['active'])} / Standby {_load_value(v['standby'])}" for ip, v in rows.items()], r))
             else:
                 checks.append(generic_check("ap_load", r))
 
 
 # ------------------------------------------------------------------ 전체 평가
+
+def _load_value(value: int | None, unit: str = "") -> str:
+    return f"{value:,}{unit}" if value is not None else "미수집"
 
 def _admin_coverage(device: dict, dc: DeviceCollection | None, metrics: dict, checks: list,
                     ifnet_readable: bool) -> dict[str, str]:
@@ -1073,6 +1078,7 @@ def evaluate_run(
                     and d.get("cluster", "") == gname and d.get("site") != "개발망"}
         expected.update(mem)
         missing = expected.difference(ld["rows"])
+        missing.update(ip for ip, row in ld["rows"].items() if row["active"] is None)
         if missing:
             if not ld.get("active_mismatch"):
                 ld["total_active"] = ld.get("reported_total")
@@ -1163,19 +1169,22 @@ def evaluate_run(
         else:
             res["metrics"]["active"] = lrow["active"]
             res["metrics"]["standby"] = lrow["standby"]
+            active = _load_value(lrow["active"], "명")
+            standby = _load_value(lrow["standby"], "명")
             mismatch = load.get("active_mismatch")
             if mismatch:
                 c = check("clients", "Client 분배", "unknown", "합계 불일치 · 분배 확인 불가",
                           [f"장비 보고 {mismatch['reported']:,}명 · 행 합계 {mismatch['sum']:,}명",
-                           f"Active {lrow['active']:,}명 · Standby {lrow['standby']:,}명"], source=load_source)
+                           f"Active {active} · Standby {standby}"], source=load_source)
                 res["checks"].append({**c, "partial": True})
                 continue
-            others = [v["active"] for k, v in load["rows"].items() if k != ip]
+            others = [v["active"] for k, v in load["rows"].items() if k != ip and v["active"] is not None]
             if load.get("missing"):
                 count = len(others)
+                peers = count + load["missing"] - int(lrow["active"] is None)
                 c = check("clients", "Client 분배", "unknown",
-                          f"Active {lrow['active']:,}명 · 비교 대상 {count}/{count + load['missing']}대 · 분배 확인 불가",
-                          [f"Standby {lrow['standby']:,}명"], source=load_source)
+                          f"Active {active} · 비교 대상 {count}/{peers}대 · 분배 확인 불가",
+                          [f"Standby {standby}"], source=load_source)
                 res["checks"].append({**c, "partial": True})
                 continue
             med = statistics.median(others) if others else None
@@ -1183,10 +1192,10 @@ def evaluate_run(
             if med and not low_total and lrow["active"] < med * th["client_ratio_pct"] / 100:
                 res["checks"].append(check("clients", "Client 분배", "warn",
                                            f"Active {lrow['active']:,}명 · 같은 클러스터 다른 WLC 중앙값 {med:,.0f}명의 {th['client_ratio_pct']:g}% 미만",
-                                           [f"Standby {lrow['standby']:,}명"], source=load_source))
+                                           [f"Standby {standby}"], source=load_source))
             else:
                 note = " · 전체 사용량 낮음" if low_total else ""
-                res["checks"].append(check("clients", "Client 분배", "ok", f"Active {lrow['active']:,} · Standby {lrow['standby']:,}{note}", [], source=load_source))
+                res["checks"].append(check("clients", "Client 분배", "ok", f"Active {active} · Standby {standby}{note}", [], source=load_source))
 
     if conn_base != cl_base.get("conn_type", {}):
         new_baselines["__cluster__"] = {**cl_base, "conn_type": conn_base}
@@ -1219,6 +1228,7 @@ def evaluate_run(
             "state": m.get("state", ""), "role": m.get("role", ""), "conn": m.get("conn", ""),
             **({"state_unreported": True} if m.get("state_unreported") else {}),
             "active": lrow.get("active"), "standby": lrow.get("standby"),
+            **({"partial_load": True} if lrow and None in lrow.values() else {}),
         })
     cluster_summary = []
     for gname in dict.fromkeys(d.get("cluster", "") for d in devices if d["role"] == "WLC"):

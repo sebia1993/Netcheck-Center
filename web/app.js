@@ -1905,13 +1905,13 @@
       // standby reading must not erase a valid active count (or vice versa).
       const samples = ms.flatMap(m => [m.active, m.standby]).filter(count);
       const maxC = samples.length ? Math.max(...samples) : null;
-      const series = (name, value) => {
+      const series = (name, value, partial) => {
         const known = count(value);
         const width = known && maxC ? value * 100 / maxC : 0;
         const bar = known ? `<i style="width:${width}%"></i>` : "";
         return `<div class="client-series ${name.toLowerCase()}${known ? "" : " unavailable"}">
           <span>${name}</span><span class="client-track" aria-hidden="true">${bar}</span>
-          <b>${known ? num(value) : "확인 불가"}</b></div>`;
+          <b>${known ? num(value) : partial ? "미수집" : "확인 불가"}</b></div>`;
       };
       const model = ci.model || ms.find((m) => m.model)?.model || "";
       const rows = ms.map((m) => {
@@ -1928,7 +1928,7 @@
           <td>${esc(m.mm_status || mmLabels[m.mm_coverage] || "확인 불가")}${m.config_state && m.config_state !== "UPDATE SUCCESSFUL" ? `<div class="note">${esc(m.config_state)}</div>` : ""}</td>
           <td>${esc(m.state || (m.state_unreported ? "멤버 등록 확인 · 연결 상태 미제공" : "확인 불가"))}${m.role ? ` <span class="note">(${esc(m.role)})</span>` : ""}</td>
           <td>${esc(m.conn || "-")}</td>
-          <td><div class="cbar">${series("Active", a)}${series("Standby", sb)}</div></td>
+          <td><div class="cbar">${series("Active", a, m.partial_load)}${series("Standby", sb, m.partial_load)}</div></td>
         </tr>`;
       }).join("");
       if (standalone) {
@@ -2433,6 +2433,15 @@ ${lines.join("\n\n")}`,[
   const BULK_PATH = "/api/admin/clear_all";
   const staleBulk = "점검 회차나 접속 상태가 변경되었습니다. 닫은 뒤 최신 결과에서 일괄 작업을 다시 열어 주세요.";
 
+  function bulkExclusions(exclusions) {
+    return [false, true].flatMap(partial => {
+      const rows = (exclusions || []).filter(d => d.partial === partial);
+      if (!rows.length) return [];
+      const details = rows.map(d => d.name + " · " + d.reason).join(" / ");
+      return [(partial ? "일부 명령 제외 " : "제외 ") + rows.length + "대 · " + details];
+    });
+  }
+
   function renderBulk() {
     const work = S.bulk;
     const panel = $("#bulkPanel");
@@ -2450,6 +2459,9 @@ ${lines.join("\n\n")}`,[
     }
     work.rendered = work.phase;
     const rows = work.review?.devices || [];
+    const commands = rows.reduce((n,d) => n + d.commands.length, 0);
+    const exclusions = bulkExclusions(work.review?.exclusions);
+    if (!exclusions.length && work.skipped?.length) exclusions.push("일괄 작업 제외 · " + work.skipped.join(" / "));
     const warningDevices = new Set(adminItems().map(item => item.dev.id));
     const list = rows.map(d => {
       const host = d.host.includes(":") ? `[${d.host}]` : d.host;
@@ -2466,8 +2478,8 @@ ${lines.join("\n\n")}`,[
       <button class="btn small" id="bulkClose" ${busy ? "disabled" : ""}>닫기</button></div>
       ${closed ? `<p id="bulkResult" role="status">${esc(work.message)}</p>` : ""}
       ${work.phase === "loading" ? '<p role="status">초기화 대상을 확인하는 중…</p>' : ""}
-      ${!closed && work.skipped?.length ? `<p class="note" role="status">일괄 작업 제외 · ${esc(work.skipped.join(" / "))}</p>` : ""}
-      ${list ? `<p><b>${rows.length}대</b> · 경고가 없는 장비도 포함될 수 있습니다. 아래 명령은 장비 카운터를 직접 초기화합니다. 이력으로 카운터를 복원할 수 없습니다.</p>
+      ${!closed ? exclusions.map(line => `<p class="note" role="status">${esc(line)}</p>`).join("") : ""}
+      ${list ? `<p><b>초기화 ${rows.length}대 · 명령 ${commands}건</b> · 경고가 없는 장비도 포함될 수 있습니다. 아래 명령은 장비 카운터를 직접 초기화합니다. 이력으로 카운터를 복원할 수 없습니다.</p>
         <ul class="bulk-targets">${list}</ul>` : ""}
       ${ready || busy ? `<div class="actions">
         <label class="check"><input type="checkbox" id="bulkRecheck" ${work.recheck ? "checked" : ""} ${busy ? "disabled" : ""}> <span id="bulkRecheckLabel">${adminRecheckLabel(true)}</span></label>
@@ -2506,7 +2518,8 @@ ${lines.join("\n\n")}`,[
     const lines = [`초기화 성공 명령 ${result.commands || 0}건`];
     if (result.history_failed) lines.push("이력 저장 실패 · 장비에서 처리된 명령은 취소되지 않습니다. 재전송하지 말고 재점검하세요.");
     if (result.uncertain) lines.push("응답 미확정 · 명령을 다시 보내지 말고 장비 상태를 재점검하세요.");
-    if (result.skipped?.length) lines.push(`제외 ${result.skipped.length}대 · ${result.skipped.join(", ")}`);
+    if (result.exclusions?.length) lines.push(...bulkExclusions(result.exclusions));
+    else if (result.skipped?.length) lines.push(`제외 ${result.skipped.length}대 · ${result.skipped.join(", ")}`);
     if (result.errors?.length) lines.push(`오류 ${result.errors.length}대 · ${result.errors.join("\n")}`);
     else if (result.error && !result.history_failed && !result.skipped?.length) lines.push(result.error);
     if (recheck) lines.push(result.recheck ? "재점검을 시작했습니다." : "재점검을 시작하지 못했습니다.");

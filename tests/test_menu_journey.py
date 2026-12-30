@@ -417,6 +417,33 @@ class MenuJourney(unittest.TestCase):
         acceptance_screen(page, "wlc-total-mismatch.png")
         self.assertFalse(self.errors)
 
+    def test_partial_client_cells_keep_real_measurements_and_hold_recovery(self):
+        from playwright.sync_api import expect
+        from tests.product_browser import acceptance_screen
+
+        original = self.engine.driver._aruba
+        def load(device_id, device, command):
+            if device.get("cluster") == "IN" and command == "show lc-cluster load distribution client":
+                return "\n".join(f"198.51.100.1{i} {value}" for i, value in enumerate(values, 1))
+            return original(device_id, device, command)
+
+        with patch.object(self.engine.driver, "_aruba", load):
+            for values in (("5 30", "100 12", "100 30", "100 30"), ("0 -", "- 12", "100 30", "100 30")):
+                self.assertIsNotNone(self.engine.run_blocking("manual"))
+        page = self._open(False, self.store.vrrp_unacked())
+        page.locator('.tabs [data-tab="cluster"]').click()
+        group = page.locator("#tab-cluster .group").filter(has_text="WLC IN 클러스터")
+        expect(group.locator(".stat").first).to_contain_text("확인 불가 · 3/4대 수집")
+        expect(group).not_to_contain_text("목록에 없음")
+        expect(group.locator('tr[data-dev="wlc1"]')).to_contain_text("복구 미확인")
+        for key, values in (("wlc1", ["0", "미수집"]), ("wlc2", ["미수집", "12"])):
+            expect(group.locator(f'tr[data-dev="{key}"] .client-series b')).to_have_text(values)
+        self._width(page)
+        page.set_viewport_size({"width": 1280, "height": 900})
+        group.evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
+        acceptance_screen(page, "wlc-partial-distribution.png")
+        self.assertFalse(self.errors)
+
     def test_partial_cluster_and_missing_admin_evidence_on_remote(self):
         from playwright.sync_api import expect
         from tests.product_browser import acceptance_screen

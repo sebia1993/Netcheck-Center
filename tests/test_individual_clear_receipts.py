@@ -251,6 +251,9 @@ class IndividualClearReceipts(TestCase):
         self.assertEqual(code, 200)
         commands = {d["id"]: d["commands"] for d in preview["review"]["devices"]}
         self.assertEqual(commands, {"bb": [COMMAND], "wlc": ["clear port link-event"]})
+        skipped, = preview["review"]["exclusions"]
+        self.assertTrue(skipped["partial"])
+        self.assertIn("RADIUS", skipped["reason"])
         self.session.responses["clear port link-event"] = ""
         code, result = self.app.handle_post(path, dict(run_id=self.rid, review=preview["review"], recheck=True))
         self.assertEqual(code, 200)
