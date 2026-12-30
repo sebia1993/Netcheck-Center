@@ -1088,6 +1088,9 @@ class ConfigStore:
                         # Fixed-slot verified driver selection is a trusted
                         # property of the original endpoint, never client input.
                         proposed_raw = {**raw}
+                        # Older forms omit controller display labels. Only an
+                        # explicit empty label requests restoration of the default.
+                        proposed_raw.setdefault("model_label", old.get("model_label"))
                         if old.get("driver_platform_verified") and all(raw.get(k)==old.get(k) for k in ("host","port","protocol","role")):
                             proposed_raw["driver_platform_verified"]=True
                         proposed = normalize_device(proposed_raw, 0)

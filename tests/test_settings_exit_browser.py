@@ -48,6 +48,43 @@ class SettingsExitBrowser(LocalFixture):
         self.expect(self.page.get_by_role("heading", name="프로그램을 종료했습니다.")).to_be_visible()
         self.assertTrue(self.session.stopped.is_set())
 
+    def test_controller_display_labels_survive_unrelated_autosave_and_explicit_edits(self):
+        cfg = self.engine.cfg
+        settings = cfg.get()
+        settings["devices"] = [
+            dict(name="CORE-01", role="BB", host="192.0.2.10"),
+            dict(name="MM-01", role="MM", host="192.0.2.11", model_label="MM-기존"),
+            dict(name="WLC-IN-01", role="WLC", host="192.0.2.12", cluster="IN", model_label="WLC-기존"),
+        ]
+        original = cfg.save(settings)["devices"]
+        page = self.page
+        page.reload()
+        page.locator('[data-tab="settings"]').click()
+
+        def row(role):
+            return page.locator(f'#devBody tr[data-role="{role}"]:visible')
+
+        def save(edit, labels):
+            with page.expect_response("**/api/config") as response:
+                edit()
+            self.assertEqual(response.value.status, 200)
+            self.expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+            saved = ConfigStore(cfg.path).get()["devices"]
+            self.assertEqual([d.get("model_label") for d in saved[1:]], labels)
+            self.assertEqual([d["id"] for d in saved], [d["id"] for d in original])
+            for before, after in zip(original[1:], saved[1:]):
+                self.assertEqual({**after, "model_label":before["model_label"]}, before)
+
+        save(lambda: row("BB").locator('[data-f="name"]').fill("CORE-02"), ["MM-기존", "WLC-기존"])
+        page.locator('[data-tab="devices"]').click()
+        page.locator('[data-tab="settings"]').click()
+        for role in ("MM", "WLC"):
+            row(role).locator("summary").click()
+            self.expect(row(role).locator('[data-f="model_label"]')).to_have_value(role + "-기존")
+        save(lambda: row("MM").locator('[data-f="model_label"]').fill("MM-수정"), ["MM-수정", "WLC-기존"])
+        save(lambda: row("WLC").locator("[data-restore-model]").click(), ["MM-수정", None])
+        self.assertEqual(self.errors, [])
+
     def test_quit_flushes_pending_name_and_stops_refresh(self):
         self.name.fill("수정한 백본")
         self.expect(self.page.locator("#devAutoNote")).to_contain_text("자동 저장 대기")

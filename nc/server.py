@@ -759,11 +759,17 @@ class App:
             ok = show_toast("무선망 통합 점검 알림 테스트", ["점검이 끝나면 이렇게 화면 오른쪽 아래에 알려 드립니다."], wait=True)
             return 200, {"ok": ok, "error": "" if ok else "Windows 알림을 띄우지 못했습니다(알림 설정이나 집중 모드를 확인하세요)."}
         if path == "/api/check":
-            if body.keys() - {"selections"}:
+            if body.keys() - {"selections", "credential_version"}:
                 return 400, {"error": "지원하지 않는 점검 요청입니다."}
             request_id = secrets.token_hex(16)
             try:
-                started = eng.start_check("manual", selections=body.get("selections"), request_id=request_id)
+                # Keep the explicit account choice valid through check admission.
+                with eng._lock:
+                    if ("credential_version" in body and
+                            body["credential_version"] != eng.creds.edit_snapshot()["credential_version"]):
+                        return 409, {"status": "credential_changed",
+                                     "error": "다른 창에서 공통 계정이 변경됐습니다. 계정을 확인한 뒤 점검하세요."}
+                    started = eng.start_check("manual", selections=body.get("selections"), request_id=request_id)
             except ValueError:
                 return 409,{"error":"일회성 항목 또는 장비 모델이 변경되었습니다. 점검 선택을 다시 확인하세요."}
             if not started:

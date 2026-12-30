@@ -165,6 +165,38 @@ class StabilityRegistration(unittest.TestCase):
         self.assertEqual({d["host"]: (d["name"],d["role"],d["port"]) for d in cfg.get()["devices"]},
                          {"192.0.2.123": ("백본 1호기", "BB", 22), "192.0.2.65": ("추가", "MM", 22)})
 
+    def test_new_paste_requires_explicit_roles_and_keeps_existing_ip_role(self):
+        from playwright.sync_api import expect
+        cfg, page, writes = self._paste_fixture([
+            dict(id="before", role="MM", host="192.0.2.10", name="기존")])
+        original = cfg.path.read_bytes()
+        field = page.locator("#bulkText")
+        field.fill("기존-수정 192.0.2.10\nCORE-02 192.0.2.20\n192.0.2.21")
+        page.locator("#bulkApply").click()
+        self.assertEqual(writes, [])
+        self.assertEqual(cfg.path.read_bytes(), original)
+        roles = page.locator("#pasteRoles select")
+        expect(roles).to_have_count(2)
+        expect(roles.first).to_be_focused()
+        roles.first.select_option("BB")
+        page.locator("#bulkApply").click()
+        expect(roles.last).to_be_focused()
+        self.assertFalse(writes)
+        roles.last.select_option("WLC")
+        # Replacing the input must not silently reuse the previous row's choice.
+        field.fill(field.input_value().replace("CORE-02", "CORE-03"))
+        page.locator("#bulkApply").click()
+        expect(roles.first).to_have_value("")
+        self.assertFalse(writes)
+        roles.first.select_option("BB")
+        roles.last.select_option("WLC")
+        page.locator("#bulkApply").click()
+        expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+        self.assertEqual(len(writes), 1)
+        self.assertEqual({d["host"]: d["role"] for d in cfg.get()["devices"]},
+                         {"192.0.2.10":"MM", "192.0.2.20":"BB", "192.0.2.21":"WLC"})
+        expect(roles).to_have_count(0)
+
     def test_paste_site_in_name_never_replaces_a_different_device(self):
         from playwright.sync_api import expect
         cfg, page, writes = self._paste_fixture([])

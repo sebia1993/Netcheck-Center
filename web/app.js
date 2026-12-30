@@ -1070,6 +1070,7 @@
   $("#extraCheckBtn").addEventListener("click", () => startManualCheck(true));
   async function startManualCheck(withExtras) {
     if (!S.st || S.startCheckRequest || S.manualCheck || S.loadingCheck || S.st.engine.running || S.failCount) return;
+    if (savingCredential) { toast("계정 저장이 끝난 뒤 점검하세요."); return; }
     if (deviceSaving || deletingDevices || changingTarget || S.devDirty) {
       toast("장비 변경 내용을 저장한 뒤 점검하세요.");
       return;
@@ -1092,6 +1093,23 @@
         if (selections === null) return;
         body = {selections};
       }
+      const form = $$("#tab-settings .cred").find(f => f.dataset.profile === "shared");
+      if (form && sharedAccountDraft(form)) {
+        const version = form.dataset.version;
+        if (form.dataset.conflict || version !== S.st.credential_version) {
+          toast("다른 창에서 변경된 공통 계정을 다시 불러온 뒤 점검하세요.");
+          gotoCredentials();
+          return;
+        }
+        const choice = await choose(`공통 계정 변경사항이 있습니다. 현재 저장된 계정은 ${S.st.credentials.shared.username}입니다.\n장비별 예외 계정은 그대로 사용합니다.`, [
+          {label:"계정 저장 후 점검", value:"save", primary:true},
+          {label:"기존 계정으로 점검", value:"existing"},
+          {label:"취소", value:null, ghost:true},
+        ]);
+        if (!choice || !form.isConnected || S.failCount || S.st.engine.running) return;
+        body.credential_version = choice === "save" ? await changeCredential(form, false, true) : version;
+        if (!body.credential_version || S.failCount || S.st.engine.running) return;
+      }
       const pending = S.manualCheck = {requestId:null, stay:false};
       S.checkError = "";
       S.completedCheck = null;
@@ -1108,6 +1126,7 @@
       schedulePoll();
     } catch (e) {
       S.manualCheck = null;
+      if (e.statusCode === "credential_changed") await refreshState();
       toast(e.message);
     } finally {
       S.startCheckRequest = false;
@@ -3874,6 +3893,16 @@ ${lines.join("\n\n")}`,[
     $("#bulkDelete").onclick = () => deleteDeviceRows(selectedDeviceRows());
   }
 
+  function renderPasteRoles(rows) {
+    const target = $("#pasteRoles");
+    target.innerHTML = rows.map(row => `<label>
+      <span>${row.line + 1}행 · ${row.name ? esc(row.name) + " · " : ""}${esc(row.host)}</span>
+      <select class="input" data-line="${row.line}"><option value="">구분 선택</option>
+        <option value="BB">백본</option><option value="MM">MM</option><option value="WLC">WLC</option>
+      </select></label>`).join("");
+    $$("select", target).forEach((el, i) => { el.value = rows[i].role || ""; });
+  }
+
   function renderSettings() {
     const el = $("#tab-settings");
     const st = S.st; if (!st) return;
@@ -3896,6 +3925,7 @@ ${lines.join("\n\n")}`,[
           다시 불러오면 이 창의 공통 계정 입력만 초기화됩니다.
           <button type="button" class="btn small" data-reload-account>다시 불러오기</button>
         </div>
+        <p class="note" data-account-draft role="status" hidden></p>
         <div class="form-row">
           <div class="field"><label for="user-${esc(p)}">아이디</label><input id="user-${esc(p)}" class="input" name="username" autocomplete="username" value="${esc(c?.username || "")}"></div>
           <div class="field"><label for="pass-${esc(p)}">비밀번호</label><input id="pass-${esc(p)}" class="input" name="password" type="password" autocomplete="current-password" placeholder="${c ? "변경할 때만 입력" : ""}"></div>
@@ -3969,7 +3999,8 @@ ${lines.join("\n\n")}`,[
         <div id="bulkBox" class="bulk" hidden>
           <label for="bulkText">한 줄에 장비 한 대씩 구분(백본/MM/WLC), 이름, IP, WLC 클러스터(IN/OUT)를 붙여넣으세요. SSH 22번을 사용합니다. 같은 IP의 장비는 갱신됩니다. 잘못된 IP가 있으면 전체 저장을 보류합니다.</label>
           <textarea class="input mono" id="bulkText" rows="7" spellcheck="false" placeholder="백본	백본 1호기	10.10.0.1&#10;MM	MM-01	10.10.1.10&#10;WLC	WLC-IN-01	10.10.2.11	IN&#10;WLC	WLC-OUT-01	10.10.3.11	OUT&#10;서울 백본	10.20.0.1&#10;태평 백본	10.30.0.1"></textarea>
-          <div class="actions" style="justify-content:flex-start;margin-top:8px"><button class="btn small primary" id="bulkApply">목록 적용</button><button type="button" class="btn small" id="pasteClose">닫기</button><span class="note" id="bulkNote"></span></div>
+          <div id="pasteRoles"></div>
+          <div class="actions" style="justify-content:flex-start;margin-top:8px"><button class="btn small primary" id="bulkApply">목록 적용</button><button type="button" class="btn small" id="pasteClose">닫기</button><span class="note" id="bulkNote" role="status"></span></div>
         </div>
         <div class="table-scroll" role="region" aria-label="점검 장비 설정 표" tabindex="0"><table class="dev-table"><thead><tr><th id="targetHeading">다음 점검</th><th>구분</th><th>이름</th><th>접속 IP</th><th class="wlc-fields">WLC 클러스터</th><th>접속 방식 · 추가 설정</th><th>접속 관리</th></tr></thead><tbody id="devBody">${devRows}</tbody></table></div>
         <p class="note" id="devAutoNote" role="status" style="font-weight:600"></p>
@@ -4095,6 +4126,7 @@ ${lines.join("\n\n")}`,[
     updateScheduleAvailability();
     for (const form of $$(".cred", el)) {
       form.onsubmit = event => { event.preventDefault(); void changeCredential(form, false); };
+      form.oninput = () => updateCredentialControls();
       $("[data-reload-account]", form).onclick = reloadSharedAccount;
       const clear = $("[data-clear]", form);
       if (clear) clear.onclick = () => changeCredential(form, true);
@@ -4112,7 +4144,7 @@ ${lines.join("\n\n")}`,[
     };
     renderDeviceAccountStates();
     // Validate the whole paste before touching a live row or queuing autosave.
-    function pastedDevice(line, existing) {
+    function pastedDevice(line, existing, selectedRole) {
       const fields = line.split(/[\s,;]+/).filter(Boolean);
       const addresses = fields.filter(s => /\d+\.\d+\.\d+\./.test(s));
       if (addresses.length !== 1) return {error:"관리 IP를 한 개 입력하세요."};
@@ -4134,15 +4166,16 @@ ${lines.join("\n\n")}`,[
       const clusters = new Set(fields.filter(s => /^(IN|OUT)$/i.test(s)).map(s => s.toUpperCase()));
       if (roles.size > 1 || clusters.size > 1) return {error:"한 장비에 서로 다른 구분이나 클러스터가 입력되었습니다."};
       const roleTok = roleTokens[0];
-      const role = roleTok ? [...roles][0]
-        : same ? $("[data-f=role]", same).value : /백본|BB/i.test(line) ? "BB" : /MM/i.test(line) ? "MM" : "WLC";
       const roleIndex = labels.indexOf(roleTok);
       const name = labels.filter((s, i) => i !== roleIndex && !/^(IN|OUT)$/i.test(s)).join(" ");
       const clusterToken = tail.find(s => /^(IN|OUT)$/i.test(s)) || (line.match(/(?:^|[\s,;\t-])(IN|OUT)(?=$|[\s,;\t-])/i) || [])[1];
-      const cluster = role === "WLC" && clusterToken ? clusterToken.toUpperCase() : "";
       // 현장명은 장비 이름에도 쓰인다. 기본 양식은 전체 이름으로만 식별한다.
       const templateName = labels.slice(roleIndex === 0 ? 1 : 0).join(" ").toLowerCase();
       const fx = fixedDevs().find(f => f.name.toLowerCase() === templateName);
+      // A hostname alone is not evidence that the endpoint is a WLC.
+      const knownRole = roleTok ? [...roles][0] : same ? $("[data-f=role]", same).value : fx?.role;
+      const role = knownRole || selectedRole;
+      const cluster = role === "WLC" && clusterToken ? clusterToken.toUpperCase() : "";
       if ((fx && (fx.role !== role || (cluster && !fx.cluster?.endsWith(" " + cluster)))) ||
           (same && role !== $("[data-f=role]", same).value)) {
         return {error:"등록된 장비 또는 기본 양식과 장비 구분·클러스터가 다릅니다. IP와 이름을 확인하세요."};
@@ -4156,11 +4189,17 @@ ${lines.join("\n\n")}`,[
           return {error:"기존 접속 방식 또는 포트와 다릅니다. 장비 설정을 확인하세요."};
         }
       }
-      return {host, tr, role, name, cluster};
+      return {host, tr, role, name, cluster, chooseRole:!knownRole};
     }
 
+    $("#bulkText").addEventListener("input", () => {
+      $("#pasteRoles").replaceChildren();
+      $("#bulkNote").textContent = "";
+    });
     $("#bulkApply").addEventListener("click", () => {
       const input = $("#bulkText"), note = $("#bulkNote"), body = $("#devBody");
+      const choices = new Map($$("#pasteRoles select").map(el => [Number(el.dataset.line), el.value]));
+      const ambiguous = [];
       const existing = new Map(devTrs().map(tr => [$("[data-f=host]",tr).value.trim(), tr]));
       const devices = [], errors = [], hosts = new Set(), targets = new Set();
       const lines = input.value.split("\n");
@@ -4168,7 +4207,7 @@ ${lines.join("\n\n")}`,[
       lines.forEach((raw, i) => {
         const line = raw.trim();
         if (!line) return;
-        const device = pastedDevice(line, existing);
+        const device = pastedDevice(line, existing, choices.get(i));
         const {host, tr} = device;
         if (device.error || hosts.has(host) || targets.has(tr)) {
           if (firstError === -1) firstError = i;
@@ -4177,6 +4216,7 @@ ${lines.join("\n\n")}`,[
         }
         hosts.add(host);
         if (tr) targets.add(tr);
+        if (device.chooseRole) ambiguous.push({...device, line:i});
         devices.push(device);
       });
       note.setAttribute("role", "status");
@@ -4194,6 +4234,14 @@ ${lines.join("\n\n")}`,[
         }
         return;
       }
+      if (ambiguous.some(d => !d.role)) {
+        renderPasteRoles(ambiguous);
+        note.classList.add("paste-error");
+        note.textContent = "전체 저장 보류 · 새 장비의 구분을 선택한 뒤 목록 적용을 누르세요.";
+        $$("#pasteRoles select").find(el => !el.value)?.focus();
+        return;
+      }
+      $("#pasteRoles").replaceChildren();
       for (const {host, tr, role, name, cluster} of devices) {
         if (!tr) {
           body.insertAdjacentHTML("beforeend", devRow({id:"", name:name || host, role, host, port:22, protocol:"ssh", enabled:true, cluster_primary:false, cluster}, body.children.length, null));
@@ -4710,6 +4758,15 @@ ${lines.join("\n\n")}`,[
   }
 
   let savingCredential = false;
+  function credentialEdited(form) {
+    const {username, password, remember} = form.elements;
+    return username.value !== username.defaultValue || !!password.value || remember.checked !== remember.defaultChecked;
+  }
+  function sharedAccountDraft(form) {
+    if (REMOTE || S.st.engine.demo || !S.st.credentials?.shared || !credentialEdited(form)) return false;
+    const current = currentAccounts();
+    return S.st.config.devices.some(d => d.enabled && d.host && !deviceReadiness(d, current).exception);
+  }
   function updateCredentialControls() {
     const wait = $("#credentialWait");
     if (!wait) return;
@@ -4718,6 +4775,12 @@ ${lines.join("\n\n")}`,[
     for (const form of $$("#tab-settings .cred")) {
       const stale = form.dataset.conflict || form.dataset.version !== S.st.credential_version;
       $("[data-account-conflict]", form).hidden = !stale;
+      const draft = $("[data-account-draft]", form);
+      draft.hidden = !!stale || savingCredential || !sharedAccountDraft(form);
+      if (!draft.hidden) {
+        const message = `저장 전입니다. 현재 공통 계정은 ${S.st.credentials.shared.username}입니다. 새 계정을 사용하려면 ‘계정 저장’을 누르세요.`;
+        if (draft.textContent !== message) draft.textContent = message;
+      }
       for (const button of $$("button", form)) {
         button.disabled = savingCredential || (!button.hasAttribute("data-reload-account") && (running || !!stale));
       }
@@ -4742,8 +4805,8 @@ ${lines.join("\n\n")}`,[
     }
   }
 
-  async function changeCredential(form, clear) {
-    if (savingCredential || S.st.engine.running || S.startCheckRequest || S.manualCheck) return;
+  async function changeCredential(form, clear, forCheck = false) {
+    if (savingCredential || S.st.engine.running || (S.startCheckRequest && !forCheck) || S.manualCheck) return;
     if (form.dataset.conflict || form.dataset.version !== S.st.credential_version) {
       updateCredentialControls();
       return;
@@ -4758,6 +4821,7 @@ ${lines.join("\n\n")}`,[
       payload.remember = fields.has("remember");
       if (!payload.username || !payload.password) {
         toast("아이디와 비밀번호를 입력한 뒤 저장하세요.");
+        if (forCheck) gotoCredentials();
         return;
       }
     }
@@ -4778,6 +4842,10 @@ ${lines.join("\n\n")}`,[
       }
       await refreshState();
       renderSettings();
+      if (forCheck) {
+        if (result.note) { toast(result.note); return; }
+        return result.credential_version;
+      }
       if (profile === "shared" && !clear && lookupDraft) {
         $("#lookupReturnNote").hidden = true;
         resumeLookup();
@@ -4812,7 +4880,8 @@ ${lines.join("\n\n")}`,[
         ...(forRender ? {row_key:tr.dataset.rowKey} : {}),
         ...(forRender && sameEndpoint ? {detected_hostname:saved.detected_hostname, detected_model_label:saved.detected_model_label} : {}),
         ...(g("name").dataset.restoreDetected === "1" ? {restore_detected_hostname:true} : {}),
-        ...(!fx && role === "BB" && g("model_label") ? {model_label:g("model_label").value.trim()} : {}), port, protocol, cluster_primary: g("cluster_primary").checked, cluster: g("cluster").value.trim(),
+        ...(!fx && g("model_label") ? {model_label:g("model_label").value.trim()} : {}),
+        port, protocol, cluster_primary: g("cluster_primary").checked, cluster: g("cluster").value.trim(),
         device_type: (tr.dataset.deviceType || "").replace(/_telnet$/, "") + ((tr.dataset.deviceType || "") && g("protocol").value === "telnet" ? "_telnet" : "") };
     });
   }
@@ -4857,7 +4926,7 @@ ${lines.join("\n\n")}`,[
     const credentials = new Map();
     for (const form of $$("#tab-settings .cred")) {
       const {username, password, remember} = form.elements;
-      if (username.value !== username.defaultValue || password.value || remember.checked !== remember.defaultChecked) {
+      if (credentialEdited(form)) {
         credentials.set(form.dataset.profile, {username:username.value, password:password.value,
           remember:remember.checked, version:form.dataset.version, conflict:form.dataset.conflict});
       }

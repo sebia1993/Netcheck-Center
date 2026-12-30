@@ -35,6 +35,9 @@ class SharedCredentialWrites(TestCase):
         self.assertEqual(code, 200)
         self.assertNotEqual(reply["credential_version"], old["credential_version"])
         self.assertNotIn("updated", str(reply))
+        code, error = self.app.handle_post("/api/check", {"credential_version": old["credential_version"]})
+        self.assertEqual((code, error["status"]), (409, "credential_changed"))
+        self.assertFalse(self.engine.running)
         for body in (old, self.clear, dict(old, clear=True), dict(old, profile="aruba")):
             code, error = self.app.handle_post("/api/credentials", body)
             self.assertEqual((code, error["status"]), (409, "credential_changed"))
