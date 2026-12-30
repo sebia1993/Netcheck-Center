@@ -123,6 +123,47 @@ class BulkJourney(unittest.TestCase):
     def test_individual_history_error_survives_reload(self):
         self._individual_reset_and_reload(True)
 
+    def _bulk_reset_and_reload(self, timeout):
+        from nc.demo import DEMO_CONFIG
+        from playwright.sync_api import expect
+
+        cfg = self.engine.cfg.get()
+        cfg["devices"] = [d.copy() for d in DEMO_CONFIG["devices"] if d["id"] == "bb2"]
+        self.engine.cfg.save(cfg)
+        self.world.index = 19
+        self.engine.run_blocking("manual", now=time.time()-60)
+        run = self.engine.run_blocking("manual", now=time.time()-30)
+        if timeout:
+            self.uncertain = {RESET}
+        page = self._open()
+        page.locator("#adminClearAll").click()
+        page.locator("#bulkExecute").click()
+        expect(page.locator("#bulkResult")).to_contain_text(
+            "응답 미확정" if timeout else "초기화 성공 명령 1건")
+        page.locator("#bulkClose").click()
+        for step in ("closed", "reloaded", "another window"):
+            if step == "reloaded":
+                page.reload()
+                page.locator('.tabs [data-tab="admin"]').click()
+            elif step == "another window":
+                page = self._open()
+            expect(page.locator("#adminSummary")).to_contain_text(
+                "확인할 항목 1건" if timeout else "확인할 항목 0건")
+            expect(page.locator("#adminOutcome")).to_contain_text("점검 당시 카운터 경고 1건")
+            expect(page.locator("#adminOutcome")).to_contain_text(
+                "응답 미확정 1건" if timeout else "처리 완료 1건")
+            expect(page.locator("#adminList [data-clear], #bulkExecute")).to_have_count(0)
+            expect(page.locator("#adminClearAll")).to_be_disabled()
+            expect(page.locator("#adminRecheck")).to_be_enabled()
+            self.assertEqual(self.store.latest_fleet_run_id(), run)
+            self.assertEqual(self.commands, [("bb2", RESET)])
+
+    def test_bulk_timeout_survives_reload(self):
+        self._bulk_reset_and_reload(True)
+
+    def test_bulk_success_survives_reload(self):
+        self._bulk_reset_and_reload(False)
+
     def _preview(self):
         from playwright.sync_api import expect
 
@@ -211,6 +252,10 @@ class BulkJourney(unittest.TestCase):
         self.assertCountEqual(self.commands, [("bb1", RESET), ("wlc1", RADIUS), ("wlc1", PORT)])
         self.assertEqual(self.world.index, 2)
         self.assertEqual(self.store.latest_fleet_run_id(), self.latest)
+        page.locator("#bulkClose").click()
+        expect(page.locator("#adminClearAll")).to_be_disabled()
+        expect(page.locator("#adminOutcome")).to_contain_text("점검 당시 카운터 경고 0건")
+        expect(page.locator("#adminRecheck")).to_be_enabled()
         page.locator('.tabs [data-tab="history"]').click()
         for row in events:
             expect(page.locator("#historyRuns .events")).to_contain_text(row["text"])

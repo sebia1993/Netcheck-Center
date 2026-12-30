@@ -2294,11 +2294,30 @@
     return { crc: dev.platform === "aos-s" ? ac.crc_aoss : ac.crc_comware, radius: ac.radius, port: ac.port }[key] || "";
   }
 
-  function adminReceipt(it) {
+  function currentReceipts() {
     const receipts = S.st?.admin_receipts;
-    if (historicalRun() || !receipts || receipts.run_id !== S.run?.id) return null;
-    return receipts.items.find(r => r.device === it.dev.id && r.key === it.check.key &&
+    return !historicalRun() && receipts?.run_id === S.run?.id ? receipts?.items || [] : [];
+  }
+
+  function adminReceipt(it) {
+    return currentReceipts().find(r => r.device === it.dev.id && r.key === it.check.key &&
       (r.target === null || r.target === it.target))?.status || null;
+  }
+
+  function adminOutcome(receipts, items, blocked) {
+    if (!receipts.length) return "";
+    const results = [`점검 당시 카운터 경고 ${items.length}건`];
+    for (const [key, label] of [["done","처리 완료"], ["uncertain","응답 미확정"], ["history_failed","이력 저장 실패"]]) {
+      const count = receipts.filter(r => r.status === key).length;
+      if (count) results.push(`${label} ${count}건`);
+    }
+    const unresolved = receipts.filter(r => r.status !== "done");
+    const detail = unresolved.map(r => `${S.run.devices[r.device]?.name || r.device} · ${ADMIN_KIND[r.key] || r.key}`);
+    return `<div id="adminOutcome" role="status">
+      <b>${results.join(" · ")}</b>
+      ${unresolved.length ? `<div class="warn">${esc([...new Set(detail)].join(", "))} · 재전송하지 말고 재점검하세요.</div>` : ""}
+      <div class="hint">${blocked ? "처리한 항목과 겹쳐 일괄 작업을 보류합니다. " : ""}아래 수치는 점검 당시 값입니다. 재점검하면 새 측정값이 표시됩니다.</div>
+    </div>`;
   }
 
   // 미확정·이력 실패는 경고 건수에 남기되 동일 명령을 다시 보내지 않는다.
@@ -2439,7 +2458,7 @@ ${lines.join("\n\n")}`,[
       if (S.bulk !== work || work.phase === "sending") return;
       S.bulk = null;
       renderAdmin();
-      $("#adminClearAll")?.focus?.();
+      ($("#adminClearAll")?.disabled ? $("#adminRecheck") : $("#adminClearAll"))?.focus?.();
     });
     if (ready) $("#bulkExecute").addEventListener("click", () => submitBulk(work));
     if (!busy && S.tab === "admin") $("#bulkHeading")?.focus?.();
@@ -2502,11 +2521,10 @@ ${lines.join("\n\n")}`,[
       }
     }
     work.message ||= "응답 미확정 · 이력과 장비 상태를 확인하세요.";
+    // Refresh the same run's durable receipts before exposing any actions again.
+    await Promise.all([loadEvents(), refreshState()]);
     work.phase = "ended";
     renderBulk();
-    // A reset can write to the existing run. A new run is not required to refresh the log.
-    await loadEvents();
-    await refreshState();
     if (S.tab === "history") renderHistory();
     schedulePoll();
   }
@@ -2559,8 +2577,12 @@ ${lines.join("\n\n")}`,[
     const writable = canClearAdmin(runId);
     const th = S.run?.summary?.thresholds || {};
     const devices = (S.st?.config?.devices || []).filter((d) => d.enabled !== false && S.run?.devices?.[d.id]?.connected);
-    const wlc = devices.filter((d) => d.role === "WLC" && (clearCmdFor(d, "radius") || clearCmdFor(d, "port"))).length;
-    const bb = devices.filter((d) => d.role === "BB" && clearCmdFor(d, "crc")).length;
+    const receipts = currentReceipts();
+    const categories = devices.flatMap(d => (d.role === "WLC" ? ["radius","port"] : d.role === "BB" ? ["crc"] : [])
+      .filter(key => clearCmdFor(d,key)).map(key => ({device:d.id,key})));
+    // Bulk commands affect the entire category even when a previous action covered only one port.
+    const blocked = categories.length > 0 && categories.every(c =>
+      receipts.some(r => r.device === c.device && r.key === c.key));
     const rows = items.map((it, i) => {
       const cmd = clearCmdFor(it.dev, it.check.key);
       const status = adminReceipt(it);
@@ -2588,13 +2610,14 @@ ${lines.join("\n\n")}`,[
     el.innerHTML = `<div class="card admin-card">
       <div class="group-head"><h2>포트·RADIUS</h2>
         <span id="adminSummary" ${!coverage?.complete && !pending && !incomplete ? "hidden" : ""}>${coveredSummary(counts, coverage)}</span>
-        ${writable && (wlc || bb) ? `<button class="btn small" id="adminClearAll" aria-controls="bulkPanel" style="margin-left:auto">일괄 작업</button>` : ""}</div>
+        ${writable && categories.length ? `<button class="btn small" id="adminClearAll" aria-controls="bulkPanel" style="margin-left:auto" ${blocked ? 'disabled aria-describedby="adminOutcome"' : ""}>일괄 작업</button>` : ""}</div>
       ${adminCoverage(coverage)}
-      ${writable && items.some(it => adminReceipt(it)) ? `<button type="button" class="btn small" id="adminRecheck">활성 장비 전체 재점검</button>` : ""}
+      ${adminOutcome(receipts, items, blocked)}
+      ${writable && receipts.length ? `<button type="button" class="btn small" id="adminRecheck">활성 장비 전체 재점검</button>` : ""}
       ${priorAlerts}
       <p class="note" ${!S.run ? "hidden" : ""}>RADIUS 응답 시간 초과(Tmout &gt; Acc+Rej), 포트 링크 이벤트 증가, 백본 CRC·포트 수신 오류 증가${th.crc_min != null ? `(${th.crc_min}개 이상)` : "(당시 기준 미저장)"}를 표시합니다.${!writable ? " 카운터는 조회 전용입니다." : ""}</p>
       ${items.length ? `<div style="overflow-x:auto"><table class="dev-table vrrp-table admin-table"><thead><tr><th>상태</th><th>종류</th><th>장비</th><th>대상</th><th>값</th><th>언제</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
-        : verified && !ifnetCount && !priorAlerts ? '<div class="vrrp-ack ok"><b>✓ 경고 없음</b></div>' : ""}
+        : verified && !ifnetCount && !priorAlerts && !receipts.length ? '<div class="vrrp-ack ok"><b>✓ 경고 없음</b></div>' : ""}
       ${writable && items.length ? `<p class="note" style="margin-top:12px">‘장비 카운터 초기화’는 장비에서 명령을 실행합니다. 명령이 없는 항목은 ‘앱 비교 기준 갱신’으로 현재 측정값만 새 기준으로 저장합니다.
         처리 기록은 ‘이력·보고서’에서 확인하세요.</p>` : ""}</div>${renderIfnetRows()}`;
     $$("[data-admin-gap]", el).forEach(button => button.addEventListener("click", () => {

@@ -219,6 +219,24 @@ class IndividualClearReceipts(TestCase):
         self.rid = self.save_run()
         self.assertEqual(self.app.handle_post(path, dict(run_id=self.rid, preview=True))[0], 200)
 
+    def test_bulk_receipts_survive_restart_and_only_a_new_fleet_run_reopens_the_scope(self):
+        path = "/api/admin/clear_all"
+        for response, status in (("", "done"), (TimeoutError(), "uncertain")):
+            with self.subTest(status=status):
+                self.rid = self.save_run()
+                self.session.responses[COMMAND] = response
+                before = len(self.session.commands)
+                body = dict(run_id=self.rid, preview=True)
+                code, preview = self.app.handle_post(path, body)
+                self.assertEqual(code, 200)
+                self.app.handle_post(path, dict(run_id=self.rid, review=preview["review"]))
+                self.save_run("device-recheck")
+                restarted = self.new_app()
+                self.assertEqual(self.receipts(restarted), [dict(device="bb", key="crc", target=None, status=status)])
+                self.assertEqual(restarted.handle_post(path, body)[0], 409)
+                self.assertEqual(self.preview(app=restarted)[0], 409)
+                self.assertEqual(len(self.session.commands), before + 1)
+
     def test_bulk_retains_other_device_and_other_category_of_same_device(self):
         cfg = self.cfg.get()
         cfg["devices"].append(dict(id="wlc", name="WLC", role="WLC", host="192.0.2.2"))

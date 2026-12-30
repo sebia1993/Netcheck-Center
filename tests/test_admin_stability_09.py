@@ -23,14 +23,9 @@ class AdminStability09(TestCase):
                 self.assertEqual(len(session.commands),1,(bulk,first,second,session.commands))
                 self.assertEqual(len(store.events),1)
                 code,new=app.handle_post(path,dict(base,preview=True))
-                if not bulk:
-                    self.assertEqual(code,409)
-                    self.assertTrue(new["conflict"])
-                    self.assertEqual(len(session.commands),1)
-                    continue
-                self.assertEqual(code,200)
-                self.assertEqual(app.handle_post(path,dict(base,review=new["review"]))[0],200)
-                self.assertEqual(len(session.commands),2)
+                self.assertEqual(code,409)
+                self.assertTrue(new["conflict"])
+                self.assertEqual(len(session.commands),1)
 
     def test_nonreturn_does_not_hold_admin_forever(self):
         fixture=fixtures.AdminReviewTests()
