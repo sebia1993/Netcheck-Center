@@ -541,7 +541,11 @@
       const run = await api(`/api/run?overview=1${target ? `&id=${target}` : ""}`);
       if (request !== S.runRequest) return false;
       if (target && run?.id !== target) throw new Error("점검 결과를 찾을 수 없습니다.");
-      if (S.run?.id !== run?.id) {
+      // A background refresh stays in the same fleet view. Manual completion
+      // supplies a target ID and explicit navigation still resets the filters.
+      const refreshingFleet = !explicit && id == null && !S.viewing &&
+        S.run?.trigger !== "device-recheck" && run?.trigger !== "device-recheck";
+      if (S.run?.id !== run?.id && !refreshingFleet) {
         S.deviceFilter = null;
         S.previousDeviceSearch = "";
         $("#deviceSearch").value = "";
@@ -757,6 +761,7 @@
     const devices = rows.filter((d) => d.host || (d.name && !d.enabled));
     const submitted = devTrs().filter(tr => $("[data-f=host]", tr).value.trim() || (!$("[data-f=enabled]",tr).checked && $("[data-f=name]",tr).value.trim() && !tr.dataset.slot));
     deviceSaving = true;
+    $("#devAutoNote").textContent = "자동 저장 중… 저장 완료 후 새로고침하세요.";
     $("#applyAddresses").disabled = true;
     updateRosterControls();
     try {
@@ -766,6 +771,7 @@
       acknowledgeDeviceRows(submitted, devices, res.config, res.saved_device_ids);
       bindDevRows();
       S.devDirty = deviceEdit!==edit;
+      if (appliedPasteEdit && edit >= appliedPasteEdit) clearPasteDraft(true);
       renderBar();renderVerdict();renderTopo();renderDeviceAccountStates();
       void refreshAccountReview();
       $("#retryDeviceSave").hidden = true;
@@ -1778,13 +1784,13 @@
     const query = ($("#deviceSearch").value || "").trim().toLowerCase();
     const devs = query ? matches.filter(d => [d.name, d.host].some(value =>
       String(value || "").toLowerCase().includes(query))) : matches;
-    $("#searchTools").hidden = !all.length;
+    $("#searchTools").hidden = !all.length && !query;
     $("#clearSearch").hidden = !query;
     $("#searchCount").textContent = query ? `검색 결과 ${devs.length}대` : "";
     const filterBar = filtered ? `<div class="status-selection"><strong>${LV[filtered]} ${matches.length}대</strong>
       <button class="btn small" id="clearDeviceFilter">${query ? "상태 필터 해제" : `전체 ${all.length}대 보기`}</button>
       ${S.previousDeviceSearch ? `<button class="btn small" id="restoreDeviceSearch" title="${esc(S.previousDeviceSearch)}">${esc(fitName(S.previousDeviceSearch, 15))} 검색 복원</button>` : ""}</div>` : "";
-    if (all.length && query && !devs.length) {
+    if (query && !devs.length && (all.length || S.run)) {
       el.innerHTML = filterBar + '<p class="empty">검색 조건에 맞는 장비가 없습니다.</p>';
       return;
     }
@@ -3900,16 +3906,63 @@ ${lines.join("\n\n")}`,[
       renderDeviceAccountStates();
       $($("#deleteActions").hidden ? "#addDev" : "#cancelDelete").focus();
     };
-    $("#pasteClose").onclick = () => { $("#bulkBox").hidden = true; $("#addDev").focus(); };
+    $("#pasteClose").onclick = () => {
+      if (!appliedPasteEdit) clearPasteDraft(false);
+      $("#bulkBox").hidden = true;
+      $("#addDev").focus();
+    };
     $("#deleteDevices").onclick = () => setDeleteMode(true);
     $("#cancelDelete").onclick = () => setDeleteMode(false);
     $("#bulkDelete").onclick = () => deleteDeviceRows(selectedDeviceRows());
   }
 
+  // An applied list is already in the editable table. Keep the source text
+  // for recovery until that table revision is acknowledged, without replay.
+  let appliedPasteEdit = 0;
+  function clearPasteDraft(saved) {
+    appliedPasteEdit = 0;
+    $("#bulkText").value = "";
+    $("#bulkText").readOnly = false;
+    $("#bulkApply").disabled = false;
+    $("#pasteRoles").replaceChildren();
+    $("#bulkNote").textContent = saved ? "목록을 저장했습니다." : "";
+    $("#bulkNote").classList.remove("paste-error");
+    $("#pasteClose").textContent = "입력 취소";
+  }
+
+  function capturePasteDraft() {
+    const input = $("#bulkText");
+    if (!input?.value) return null;
+    const note = $("#bulkNote");
+    return {text:input.value, start:input.selectionStart, end:input.selectionEnd, scroll:input.scrollTop,
+      hidden:$("#bulkBox").hidden, message:note.textContent, error:note.classList.contains("paste-error"),
+      roles: $$("#pasteRoles select").map(el => ({line:Number(el.dataset.line),
+        label:el.previousElementSibling.textContent, role:el.value}))};
+  }
+
+  function restorePasteDraft(draft) {
+    if (!draft) return;
+    const input = $("#bulkText");
+    input.value = draft.text;
+    $("#bulkBox").hidden = draft.hidden;
+    $("#bulkNote").textContent = draft.message;
+    $("#bulkNote").classList.toggle("paste-error", draft.error);
+    renderPasteRoles(draft.roles);
+    input.setSelectionRange(draft.start, draft.end);
+    input.scrollTop = draft.scroll;
+    if (appliedPasteEdit) lockAppliedPaste();
+  }
+
+  function lockAppliedPaste() {
+    $("#bulkApply").disabled = true;
+    $("#bulkText").readOnly = true;
+    $("#pasteClose").textContent = "닫기";
+  }
+
   function renderPasteRoles(rows) {
     const target = $("#pasteRoles");
     target.innerHTML = rows.map(row => `<label>
-      <span>${row.line + 1}행 · ${row.name ? esc(row.name) + " · " : ""}${esc(row.host)}</span>
+      <span>${esc(row.label ?? ((row.line + 1) + "행 · " + (row.name ? row.name + " · " : "") + row.host))}</span>
       <select class="input" data-line="${row.line}"><option value="">구분 선택</option>
         <option value="BB">백본</option><option value="MM">MM</option><option value="WLC">WLC</option>
       </select></label>`).join("");
@@ -4013,7 +4066,7 @@ ${lines.join("\n\n")}`,[
           <label for="bulkText">한 줄에 장비 한 대씩 구분(백본/MM/WLC), 이름, IP, WLC 클러스터(IN/OUT)를 붙여넣으세요. SSH 22번을 사용합니다. 같은 IP의 장비는 갱신됩니다. 잘못된 IP가 있으면 전체 저장을 보류합니다.</label>
           <textarea class="input mono" id="bulkText" rows="7" spellcheck="false" placeholder="백본	백본 1호기	10.10.0.1&#10;MM	MM-01	10.10.1.10&#10;WLC	WLC-IN-01	10.10.2.11	IN&#10;WLC	WLC-OUT-01	10.10.3.11	OUT&#10;서울 백본	10.20.0.1&#10;태평 백본	10.30.0.1"></textarea>
           <div id="pasteRoles"></div>
-          <div class="actions" style="justify-content:flex-start;margin-top:8px"><button class="btn small primary" id="bulkApply">목록 적용</button><button type="button" class="btn small" id="pasteClose">닫기</button><span class="note" id="bulkNote" role="status"></span></div>
+          <div class="actions" style="justify-content:flex-start;margin-top:8px"><button class="btn small primary" id="bulkApply">목록 적용</button><button type="button" class="btn small" id="pasteClose">입력 취소</button><span class="note" id="bulkNote" role="status"></span></div>
         </div>
         <div class="table-scroll" role="region" aria-label="점검 장비 설정 표" tabindex="0"><table class="dev-table"><thead><tr><th id="targetHeading">다음 점검</th><th>구분</th><th>이름</th><th>접속 IP</th><th class="wlc-fields">WLC 클러스터</th><th>접속 방식 · 추가 설정</th><th>접속 관리</th></tr></thead><tbody id="devBody">${devRows}</tbody></table></div>
         <p class="note" id="devAutoNote" role="status" style="font-weight:600"></p>
@@ -4272,8 +4325,9 @@ ${lines.join("\n\n")}`,[
       $("#accountFilter").value = "all";
       renderDeviceAccountStates();
       note.textContent = "새로 " + (devices.length - targets.size) + "대, 갱신 " + targets.size + "대 · 장비 목록에서 저장 상태를 확인하세요.";
+      appliedPasteEdit = deviceEdit;
+      lockAppliedPaste();
       saveDevices();
-      input.value = "";
     });
     $("#addManual").addEventListener("click", () => {
       $("#addDeviceDialog").close();
@@ -4944,7 +4998,7 @@ ${lines.join("\n\n")}`,[
           remember:remember.checked, version:form.dataset.version, conflict:form.dataset.conflict});
       }
     }
-    return {manual:manualEdits(), credentials, remotePassword:$("#mPw")?.value,
+    return {manual:manualEdits(), credentials, paste:capturePasteDraft(), remotePassword:$("#mPw")?.value,
       retry:$("#retryDeviceSave")?.hidden === false, deviceNote:$("#devAutoNote")?.textContent};
   }
 
@@ -4953,6 +5007,7 @@ ${lines.join("\n\n")}`,[
   }
 
   function restoreSettingsDraft(draft) {
+    restorePasteDraft(draft.paste);
     for (const selector of Object.values(manualSections)) {
       for (const field of $$(selector, $("#tab-settings"))) {
         field.dataset.saved = inputValue(field);
@@ -5709,11 +5764,11 @@ ${lines.join("\n\n")}`,[
     if (button.disabled || S.closed) return;
     if (settingsBusy()) return toast("저장 중입니다. 완료된 뒤 다시 종료하세요.");
     const draft = captureSettingsDraft();
-    const unsaved = draft.manual.size || draft.credentials.size || draft.remotePassword;
+    const unsaved = draft.manual.size || draft.credentials.size || draft.remotePassword || (draft.paste && !appliedPasteEdit);
     const message = backgroundRegistered(S.st)
       ? "Windows 예약 등록됨 · " + (backgroundWarning(S.st) || (LOCAL ? "프로그램 종료 후에도 정해진 시간에 자동 점검합니다." : "창을 닫아도 정해진 시간에 자동 점검합니다."))
       : "끄면 이 프로그램의 자동 점검도 멈춥니다.";
-    const prompt = unsaved ? "저장하지 않은 계정·설정 변경을 버리고 종료할까요? 입력을 유지하려면 취소하세요." : "프로그램을 끌까요?";
+    const prompt = unsaved ? "저장하지 않은 계정·설정 또는 붙여넣은 목록을 버리고 종료할까요? 입력을 유지하려면 취소하세요." : "프로그램을 끌까요?";
     const backup = S.st.backup_write_failed;
     if (!confirm([prompt, S.devDirty && "장비 목록은 저장한 뒤 종료합니다.",
       backup && "복구용 사본은 최신 상태가 아닙니다.", message].filter(Boolean).join("\n"))) return;
@@ -5757,6 +5812,14 @@ ${lines.join("\n\n")}`,[
       return;
     }
     document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;font-size:18px;color:#5b6577">프로그램을 껐습니다. 이 탭을 닫아도 됩니다.<br><br>다시 켜려면 ‘웹 버전으로 실행’을 실행하세요.</div>`;
+  });
+
+  // Keep the browser on this draft if the user cancels a reload. Never
+  // start a second save from an unload event or bypass address review.
+  if (!REMOTE) window.addEventListener("beforeunload", event => {
+    if (S.closed || (!S.devDirty && !deviceSaving && !$("#bulkText")?.value)) return;
+    event.preventDefault();
+    event.returnValue = true;
   });
 
   // 창을 다시 열거나(최소화 해제) 휴대폰 화면을 다시 켜면 바로 최신 상태로

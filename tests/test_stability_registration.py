@@ -165,6 +165,48 @@ class StabilityRegistration(unittest.TestCase):
         self.assertEqual({d["host"]: (d["name"],d["role"],d["port"]) for d in cfg.get()["devices"]},
                          {"192.0.2.123": ("백본 1호기", "BB", 22), "192.0.2.65": ("추가", "MM", 22)})
 
+    def test_paste_draft_survives_tabs_error_selection_and_save_retry(self):
+        from playwright.sync_api import expect
+        cfg, page, writes = self._paste_fixture([])
+        field = page.locator("#bulkText")
+        apply = page.locator("#bulkApply")
+        text = "BB CORE-02 192.0.2.20\nWLC WLC-OUT-01 192.0.2.300 OUT"
+        def revisit():
+            page.locator('[data-tab="devices"]').click()
+            page.locator('[data-tab="settings"]').click()
+
+        field.fill(text)
+        apply.click()
+        revisit()
+        expect(field).to_have_value(text)
+        expect(page.locator("#bulkNote")).to_contain_text("2행")
+        self.assertEqual(field.evaluate("e=>e.value.slice(e.selectionStart,e.selectionEnd)"),text.splitlines()[1])
+        self.assertFalse(writes)
+        self.assertEqual(cfg.get()["devices"], [])
+        page.locator("#pasteClose").click()
+        revisit()
+        expect(field).to_have_value("")
+        page.locator("#addDev").click()
+        page.locator("#bulkDev").click()
+        corrected = text.replace(".300 ", ".30 ").replace("BB ", "")
+        field.fill(corrected)
+        apply.click()
+        page.locator("#pasteRoles select").select_option("BB")
+        revisit()
+        expect(page.locator("#pasteRoles select")).to_have_value("BB")
+        page.route("**/api/config", lambda r: r.fulfill(status=503, json={"error":"저장 실패"}), times=1)
+        apply.click()
+        expect(page.locator("#retryDeviceSave")).to_be_visible()
+        revisit()
+        expect(field).to_have_value(corrected)
+        expect(apply).to_be_disabled()
+        page.locator("#retryDeviceSave").click()
+        expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+        expect(field).to_have_value("")
+        expect(apply).to_be_enabled()
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(len(cfg.get()["devices"]), 2)
+
     def test_new_paste_requires_explicit_roles_and_keeps_existing_ip_role(self):
         from playwright.sync_api import expect
         cfg, page, writes = self._paste_fixture([

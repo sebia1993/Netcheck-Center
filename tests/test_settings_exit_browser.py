@@ -85,6 +85,38 @@ class SettingsExitBrowser(LocalFixture):
         save(lambda: row("WLC").locator("[data-restore-model]").click(), ["MM-수정", None])
         self.assertEqual(self.errors, [])
 
+    def test_refresh_guard_spans_pending_sending_and_failed_edits_until_ack(self):
+        page = self.page
+        note = page.locator("#devAutoNote")
+        self.accept = False
+        held = []
+        page.route("**/api/config", lambda route: held.append(route), times=1)
+
+        def cancel_refresh():
+            with page.expect_event("dialog", timeout=5000) as prompt:
+                page.evaluate("() => { setTimeout(() => location.reload(), 0); }")
+            self.assertEqual(prompt.value.type, "beforeunload")
+            self.expect(self.name).to_have_value("유선망 3호기")
+
+        self.name.click()  # Browsers only allow beforeunload prompts after user interaction.
+        self.name.fill("유선망 3호기")
+        self.expect(note).to_contain_text("자동 저장 대기")
+        cancel_refresh()
+        self.expect(note).to_contain_text("자동 저장 중")
+        cancel_refresh()
+        self.assertEqual(len(held), 1)
+        held[0].fulfill(status=500, json={"error": "저장 실패"})
+        self.expect(note).to_contain_text("저장 실패")
+        cancel_refresh()
+        page.locator("#retryDeviceSave").click()
+        self.expect(note).to_contain_text("자동 저장됨")
+        page.reload()
+        page.locator('[data-tab="settings"]').click()
+        self.expect(self.name).to_have_value("유선망 3호기")
+        self.assertEqual(len(self.dialogs), 3)
+        self.assertEqual(self.posts.count("/api/config"), 2)
+        self.assertEqual(self.errors, [])
+
     def test_quit_flushes_pending_name_and_stops_refresh(self):
         self.name.fill("수정한 백본")
         self.expect(self.page.locator("#devAutoNote")).to_contain_text("자동 저장 대기")

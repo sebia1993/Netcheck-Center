@@ -25,6 +25,48 @@ class SearchRefreshBrowser(LocalFixture):
         page.goto(f"{self.origin}/#ticket={self.session.issue()}&window=abcdef0123456789")
         return page
 
+    def test_latest_fleet_refresh_reapplies_search_until_explicit_clear(self):
+        from playwright.sync_api import expect
+
+        first = self.engine.run_blocking("manual", now=time.time() - 120)
+        page = self.open_page()
+        search = page.locator("#deviceSearch")
+        rows = page.locator("#deviceList .row[data-dev]")
+        expect(rows).to_have_count(22)
+        search.fill("WLC-IN-01")
+        search.evaluate("field => field.setSelectionRange(1, 4)")
+        expect(rows).to_have_count(1)
+
+        def refresh():
+            latest = self.engine.run_blocking("auto")
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            expect(page.locator("#fleetScope")).to_contain_text(f"#{latest}")
+            expect(search).to_have_value("WLC-IN-01")
+            expect(search).to_be_focused()
+            self.assertEqual(search.evaluate("f => [f.selectionStart, f.selectionEnd]"), [1, 4])
+
+        refresh()
+        expect(rows).to_have_count(1)
+        expect(rows).to_have_attribute("data-dev", "wlc1")
+        cfg = self.engine.cfg.get()
+        next(d for d in cfg["devices"] if d["id"] == "wlc1")["enabled"] = False
+        self.engine.cfg.save(cfg)
+        refresh()
+        expect(rows).to_have_count(0)
+        expect(page.locator("#searchCount")).to_have_text("검색 결과 0대")
+        expect(page.locator("#deviceList")).to_contain_text("검색 조건에 맞는 장비가 없습니다")
+        page.locator("#clearSearch").click()
+        expect(search).to_have_value("")
+        expect(rows).to_have_count(21)
+        search.fill("WLC-IN-02")
+        page.locator('.tabs [data-tab="history"]').click()
+        page.locator(f'.cell[data-run="{first}"][data-history-id="bb1"]').click()
+        expect(page.locator(".report-run")).to_contain_text(f"회차 #{first}")
+        page.locator('.tabs [data-tab="devices"]').click()
+        expect(search).to_have_value("")
+        expect(rows).to_have_count(22)
+        self.assertEqual(self.errors, [])
+
     def test_raw_highlight_and_copy_use_literal_command_output(self):
         from playwright.sync_api import expect
         self.engine.run_blocking("manual", now=time.time() - 73 * 3600)
