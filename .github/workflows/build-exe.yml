@@ -57,6 +57,12 @@ jobs:
         with:
           node-version: "22"
 
+      - name: 모의 장비용 TCP 22 사전 확인
+        shell: pwsh
+        env:
+          NC_TEST_RUNNER: ${{ runner.environment }}
+        run: ./tools/with-test-ssh-port.ps1 -Preflight
+
       - name: 패키지 설치 (검증된 빌드 버전)
         shell: pwsh
         run: |
@@ -219,14 +225,16 @@ jobs:
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: "1"
         run: |
-          & .\.browser-venv\Scripts\python.exe tests\windows_switch_registration_partial_check.py dist\NetcheckCenter\NetcheckCenter.exe *> packaged_registration_negative.log
-          $code = $LASTEXITCODE
-          Get-Content packaged_registration_negative.log
-          if ($code -ne 0) { throw "패키지 등록 거부 경로 실패: $code" }
-          & .\.browser-venv\Scripts\python.exe tests\windows_switch_registration_positive_check.py dist\NetcheckCenter\NetcheckCenter.exe *> packaged_registration_positive.log
-          $code = $LASTEXITCODE
-          Get-Content packaged_registration_positive.log
-          if ($code -ne 0) { throw "패키지 정상 등록 검증 실패: $code" }
+          ./tools/with-test-ssh-port.ps1 -Test {
+            & .\.browser-venv\Scripts\python.exe tests\windows_switch_registration_partial_check.py dist\NetcheckCenter\NetcheckCenter.exe *> packaged_registration_negative.log
+            $code = $LASTEXITCODE
+            Get-Content packaged_registration_negative.log
+            if ($code -ne 0) { throw "패키지 등록 거부 경로 실패: $code" }
+            & .\.browser-venv\Scripts\python.exe tests\windows_switch_registration_positive_check.py dist\NetcheckCenter\NetcheckCenter.exe *> packaged_registration_positive.log
+            $code = $LASTEXITCODE
+            Get-Content packaged_registration_positive.log
+            if ($code -ne 0) { throw "패키지 정상 등록 검증 실패: $code" }
+          }
 
       - name: 패키지 등록 시험 결과 보관
         if: ${{ always() && steps.packaged_registration.outcome != 'skipped' }}
