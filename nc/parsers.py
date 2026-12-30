@@ -895,7 +895,8 @@ def parse_load_distribution(text: str) -> dict[str, Any]:
     if total is not None and total < computed:
         return {"rows": rows, "total_active": None, "reported_total": total,
                 "active_mismatch": {"reported": total, "sum": computed}}
-    return {"rows": rows, "total_active": total if total is not None else computed if rows and len(known) == len(rows) else None,
+    complete_sum = computed if rows and len(known) == len(rows) else None
+    return {"rows": rows, "total_active": total if total is not None else complete_sum,
             "reported_total": total}
 
 

@@ -1082,7 +1082,7 @@ def evaluate_run(
         if missing:
             if not ld.get("active_mismatch"):
                 ld["total_active"] = ld.get("reported_total")
-            ld["missing"] = len(missing)
+            ld["missing"] = missing
         member_source = cl.get("membership_source") or cl.get("source")
         load_source = cl.get("load_source") or cl.get("source")
         sources = list(dict.fromkeys(s for s in (member_source, load_source) if s))
@@ -1181,7 +1181,7 @@ def evaluate_run(
             others = [v["active"] for k, v in load["rows"].items() if k != ip and v["active"] is not None]
             if load.get("missing"):
                 count = len(others)
-                peers = count + load["missing"] - int(lrow["active"] is None)
+                peers = count + len(load["missing"] - {ip})
                 c = check("clients", "Client 분배", "unknown",
                           f"Active {active} · 비교 대상 {count}/{peers}대 · 분배 확인 불가",
                           [f"Standby {standby}"], source=load_source)
