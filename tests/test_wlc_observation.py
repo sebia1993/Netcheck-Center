@@ -118,3 +118,40 @@ class DistributionObservation(TestCase):
         self.assertEqual([c["level"] for c in timeline], ["warn", "unknown", "unknown", "warn", "ok"])
         self.assertEqual(timeline[0]["since"], timeline[3]["since"])
         self.assertEqual(changes, ["new", "recovered"])
+
+    def test_impossible_total_cannot_recover_or_restart_a_distribution_warning(self):
+        from nc.cluster_overview import cluster_overview
+
+        devices = [dict(id=f"w{i}", name=f"WLC-{i}", role="WLC", host=f"192.0.2.1{i}", cluster="IN")
+                   for i in range(1, 5)]
+        cfg = validate({"devices": devices})
+        data = {d["id"]: DeviceCollection(d["id"], True) for d in devices}
+        previous = None
+        timeline, changes = [], []
+        for i, reported in enumerate((305, 0, 304, 305, 0)):
+            values = (5, 100, 100, 100) if i < 4 else (0, 0, 0, 0)
+            output = "\n".join(f"192.0.2.1{j}  {n}  30" for j, n in enumerate(values, 1))
+            output += f"\nTotal: Active Clients {reported}"
+            group = {"load": CmdResult("load", "분배", "load", output, True)}
+            ts = 1792642500 + i * 3600
+            run, _ = evaluate_run(cfg, data, {"IN": group}, {}, {}, now=ts)
+            run["started"] = ts
+            events = Engine._check_changes(previous, run, ts)
+            changes.extend(e[2] for e in events if e[0] == "w1" and "Client 분배" in e[3])
+            device = run["devices"]["w1"]
+            timeline.append(next(c for c in device["checks"] if c["key"] == "clients"))
+            view = cluster_overview(run)
+            if i in (1, 2):
+                self.assertEqual(device["metrics"]["active"], 5)
+                self.assertIsNone(run["summary"]["total_active"])
+                self.assertIsNone(view["total"])
+                self.assertIn("합계 불일치", view["label"])
+                self.assertIn(f"장비 보고 {reported}명", view["label"])
+                self.assertIn("행 합계 305명", view["label"])
+                self.assertIn("복구 미확인", timeline[-1]["summary"])
+            else:
+                self.assertEqual(view["total"], reported)
+            previous = run
+        self.assertEqual([c["level"] for c in timeline], ["warn", "unknown", "unknown", "warn", "ok"])
+        self.assertEqual(timeline[0]["since"], timeline[3]["since"])
+        self.assertEqual(changes, ["new", "recovered"])

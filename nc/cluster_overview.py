@@ -22,6 +22,7 @@ def cluster_overview(run: dict) -> dict:
             devices[device.get("cluster", "")].append(device)
 
     totals = {}
+    mismatches = {}
     standalone = []
     for name in dict.fromkeys([*groups, *members, *devices]):
         group = groups.get(name, {})
@@ -33,6 +34,14 @@ def cluster_overview(run: dict) -> dict:
         count = group.get("members")
         expected = max(1, len(saved), count if _count(count) else 0)
         active = group.get("total_active")
+        # Older snapshots kept the raw reported total. Only compare known
+        # Active values, without turning gaps into zeroes or rewriting verdicts.
+        discrepancy = group.get("active_mismatch") or {}
+        reported = discrepancy.get("reported", active)
+        observed = discrepancy.get("sum", sum(m["active"] for m in rows if _count(m.get("active"))))
+        if _count(reported) and _count(observed) and reported < observed:
+            mismatches[name] = f"합계 불일치 · 장비 보고 {reported:,}명 / 행 합계 {observed:,}명"
+            active = None
         # Older parsers could compute a subtotal from only the rows they understood.
         complete = len(rows) >= expected and all(_count(m.get("active")) for m in rows)
         totals[name] = active if complete and _count(active) else None
@@ -51,8 +60,11 @@ def cluster_overview(run: dict) -> dict:
             label += " 모두 수집"
     elif not standalone and summary.get("total_active") is not None:
         label = "Active Client 확인 불가"
+    # Reports and the main view need the complete message. The cluster tab
+    # already shows the conflicting numbers next to the affected group.
+    details = "".join(f" · {name or '이름 없는 클러스터'} {reason}" for name, reason in mismatches.items())
     return {"eligible": len(totals), "missing": missing, "total": total, "totals": totals,
-            "standalone": standalone, "label": label}
+            "standalone": standalone, "label": label + details, "coverage_label": label, "mismatches": mismatches}
 
 
 def report_members(run: dict, overview: dict) -> list[dict]:

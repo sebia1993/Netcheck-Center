@@ -305,6 +305,7 @@ def make_remote_handler(ra: RemoteAccess):
                     code, payload = 400, {"error": f"요청 값 오류: {exc}"}
                 if url.path == "/api/state" and code == 200:
                     payload = dict(payload, remote_view=True, credentials={}, background={}, remote={})
+                    payload.pop("credential_version", None)
                 return self._send(code, payload)
             self._send(404, {"error": "없는 경로입니다."})
 

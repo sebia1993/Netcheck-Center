@@ -219,7 +219,7 @@ class App:
             **self.engine.cfg.backup_status(),
             "remote": self.remote.status() if self.remote else {},
             "engine": self.engine.status(),
-            "credentials": self.engine.creds.status(),
+            **self.engine.creds.edit_snapshot(),
             "credential_profiles": CREDENTIAL_PROFILES,
             "keyring": self.engine.creds.keyring_available,
             "baseline_times": self.engine.store.baseline_times(),
@@ -775,9 +775,12 @@ class App:
                 return 400, {"error": "알 수 없는 계정 종류입니다."}
             # Engine._begin_run uses this lock for manual, scheduled and single-device checks.
             # A check arriving during a write must wait for it instead of missing its slot.
-            with eng._lock:
+            with eng._lock, eng.creds._lock:
                 if eng.running:
                     return 409, {"error": "점검이 끝난 뒤 접속 계정을 다시 저장하거나 지워 주세요."}
+                if body.get("credential_version") != eng.creds.edit_snapshot()["credential_version"]:
+                    return 409, {"status": "credential_changed",
+                                 "error": "다른 창에서 공통 계정이 변경됐습니다. 현재 계정을 다시 불러오세요."}
                 if body.get("clear"):
                     note = eng.creds.clear(profile)
                 else:
@@ -786,7 +789,7 @@ class App:
                     if not user or not pw:
                         return 400, {"error": "아이디와 비밀번호를 모두 입력하세요."}
                     note = eng.creds.set(profile, Credential(user, pw), bool(body.get("remember")))
-                return 200, {"ok": True, "note": note, "credentials": eng.creds.status()}
+                return 200, {"ok": True, "note": note, **eng.creds.edit_snapshot()}
         if path == "/api/config":
             try:
                 if body.get("action") == "retry_backup":

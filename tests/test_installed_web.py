@@ -140,6 +140,41 @@ class LocalAPI(LocalFixture):
 
 @unittest.skipUnless(BROWSER_SELECTED, "Select a local Chromium browser or Edge")
 class LocalBrowser(LocalFixture):
+    def test_stale_window_cannot_remove_a_replaced_shared_account(self):
+        from playwright.sync_api import sync_playwright, expect
+        from nc.credentials import Credential
+        self.engine.demo = False
+        self.engine.creds.set("shared", Credential("operator-A", "first"), False)
+        pw = self.enterContext(sync_playwright())
+        browser = self.enterContext(pw.chromium.launch(**launch_options()))
+
+        def open_settings(marker):
+            page = browser.new_page()
+            page.goto(f"{self.origin}/#ticket={self.session.issue()}&window={marker:016d}")
+            page.locator('[data-tab="settings"]').click()
+            expect(page.locator("#user-shared")).to_have_value("operator-A")
+            return page
+
+        a, b = open_settings(12), open_settings(34)
+        a.locator("#sSite").fill("유지할 사업장")
+        a.locator("#pass-shared").fill("uncommitted")
+        b.locator("#user-shared").fill("operator-B")
+        b.locator("#pass-shared").fill("replacement")
+        b.get_by_role("button", name="계정 저장", exact=True).click()
+        expect(b.locator(".cred-head")).to_contain_text("operator-B")
+        clear = a.get_by_role("button", name="계정 지우기", exact=True)
+        if clear.is_enabled():  # A may already know about the conflict after a poll.
+            clear.click(timeout=3000)
+        expect(a.locator(".cred")).to_contain_text("다른 창에서")
+        expect(clear).to_be_disabled()
+        expect(a.get_by_role("button", name="계정 저장", exact=True)).to_be_disabled()
+        self.assertEqual(self.engine.creds.get(), Credential("operator-B", "replacement"))
+        a.locator("[data-reload-account]").click()
+        expect(a.locator("#user-shared")).to_have_value("operator-B")
+        expect(a.locator("#pass-shared")).to_have_value("")
+        expect(a.locator("#sSite")).to_have_value("유지할 사업장")
+        expect(clear).to_be_enabled()
+
     def test_installed_login_reload_reports_and_browser_close(self):
         from playwright.sync_api import sync_playwright, expect
         pw = self.enterContext(sync_playwright())

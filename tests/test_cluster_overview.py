@@ -64,6 +64,21 @@ class ClusterOverviewTests(TestCase):
                 self.assertIn(label, html)
                 self.assertEqual(sheet["A3"].value, label)
 
+    def test_legacy_reported_zero_cannot_hide_members_in_either_export(self):
+        run = snapshot(305, 20)
+        run["summary"]["clusters"][0]["total_active"] = 0
+        html, sheet = self.reports(run)
+        for summary in (html, sheet["A3"].value):
+            self.assertIn("Active Client 20명", summary)
+            self.assertIn("IN 합계 불일치", summary)
+            self.assertIn("장비 보고 0명", summary)
+            self.assertIn("행 합계 305명", summary)
+        # A report may cover peers outside the locally configured inventory.
+        run["summary"]["clusters"][0]["total_active"] = 325
+        html, sheet = self.reports(run)
+        self.assertIn("Active Client 345명", html)
+        self.assertNotIn("합계 불일치", sheet["A3"].value)
+
     def test_old_guessed_connection_is_not_shown_as_observed(self):
         run = snapshot()
         run["summary"]["cluster"][1].update(conn="Type-A", mm_coverage="unavailable")

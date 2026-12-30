@@ -210,7 +210,9 @@ class ApiCredentialBoundaries(unittest.TestCase):
             eng, _ = make(Path(tmp))
             try:
                 with patch.object(eng.creds, "clear", return_value="saved account could not be removed"):
-                    status, result = App(eng, Path(tmp)).handle_post("/api/credentials", {"profile": "shared", "clear": True})
+                    status, result = App(eng, Path(tmp)).handle_post("/api/credentials", {
+                        "profile": "shared", "clear": True,
+                        "credential_version": eng.creds.edit_snapshot()["credential_version"]})
                 self.assertEqual(status, 200)
                 self.assertIn("could not be removed", result.get("note") or "")
             finally:

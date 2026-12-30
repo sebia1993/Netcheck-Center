@@ -1878,6 +1878,7 @@
       const ci = info.get(name) || {};
       const standalone = overview?.standalone.includes(name) ?? ci.standalone;
       const total = overview?.totals[name];
+      const mismatch = overview?.mismatches?.[name];
       const leader = ms.find((m) => m.role === "Leader");
       const mmGap = ms.some(m => m.mm_coverage === "unavailable");
       const measured = ms.filter(m => count(m.active)).length;
@@ -1924,12 +1925,13 @@
           <div class="stat"><div class="k">MM 보고 Up</div><div class="v">${observedCount(ms, "mm_status", "Up")}</div></div>
           <div class="stat"><div class="k">Leader</div><div class="v" style="font-size:18px">${esc(leader?.name || "확인 불가")}</div></div>
         </div>
+        ${typeof mismatch === "string" ? `<p class="cluster-coverage partial">${esc(mismatch)} · Client 분배를 확인할 수 없습니다. 다시 점검하세요.</p>` : ""}
         ${mmGap ? '<p class="cluster-coverage partial">MM 보고 확인 불가 · WLC 상태는 직접 점검과 클러스터 연결 결과를 기준으로 표시합니다. 이전 장애는 복구가 확인될 때까지 유지합니다.</p>' : ""}
         <div class="table-scroll" role="region" aria-label="${esc(name || "WLC")} 클러스터 상태 표" tabindex="0"><table class="grid"><thead><tr><th>WLC</th><th>상태 및 원인</th><th>MM 보고</th><th>클러스터</th><th>Connection-Type</th>
           <th>Client 분배 (명) <span class="client-scale">${maxC == null ? "측정값 없음" : maxC ? `0 – ${num(maxC)}` : "측정값 0명"}</span></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
     };
     const soloN = overview?.standalone.length;
-    el.innerHTML = (overview?.label ? `<p class="cluster-coverage${overview.missing.length ? " partial" : ""}">${esc(overview.label)}${soloN ? ` · 단독 운영 ${soloN}개 묶음 제외` : ""}</p>` : "")
+    el.innerHTML = (overview?.label ? `<p class="cluster-coverage${overview.missing.length ? " partial" : ""}">${esc(overview.coverage_label ?? overview.label)}${soloN ? ` · 단독 운영 ${soloN}개 묶음 제외` : ""}</p>` : "")
       + names.map(block).join("")
       + `<div class="legend"><span>MM 수집 · ${esc(s.mm_source || "-")}</span></div>`;
     $$("tr[data-dev]", el).forEach((tr) => tr.addEventListener("click", () => openDrawer(tr.dataset.dev, true)));
@@ -3864,8 +3866,13 @@ ${lines.join("\n\n")}`,[
     const creds = st.credentials || {};
     const credCard = Object.entries(st.credential_profiles).map(([p, label]) => {
       const c = creds[p];
-      return `<form class="cred" data-profile="${p}">
+      return `<form class="cred" data-profile="${p}" data-version="${esc(st.credential_version)}">
         <div class="cred-head"><b>${esc(label)}</b><span class="badge unknown" ${p === "shared" ? 'id="sharedStorageBadge"' : ""}>${c ? `입력됨: ${esc(c.username)}` : "미입력"}</span></div>
+        <div class="note" role="alert" data-account-conflict hidden>
+          다른 창에서 공통 계정이 변경됐습니다. 저장하거나 지우지 않았습니다.
+          다시 불러오면 이 창의 공통 계정 입력만 초기화됩니다.
+          <button type="button" class="btn small" data-reload-account>다시 불러오기</button>
+        </div>
         <div class="form-row">
           <div class="field"><label for="user-${esc(p)}">아이디</label><input id="user-${esc(p)}" class="input" name="username" autocomplete="username" value="${esc(c?.username || "")}"></div>
           <div class="field"><label for="pass-${esc(p)}">비밀번호</label><input id="pass-${esc(p)}" class="input" name="password" type="password" autocomplete="current-password" placeholder="${c ? "변경할 때만 입력" : ""}"></div>
@@ -4065,6 +4072,7 @@ ${lines.join("\n\n")}`,[
     updateScheduleAvailability();
     for (const form of $$(".cred", el)) {
       form.onsubmit = event => { event.preventDefault(); void changeCredential(form, false); };
+      $("[data-reload-account]", form).onclick = reloadSharedAccount;
       const clear = $("[data-clear]", form);
       if (clear) clear.onclick = () => changeCredential(form, true);
     }
@@ -4684,16 +4692,43 @@ ${lines.join("\n\n")}`,[
     if (!wait) return;
     const running = !!(S.st.engine.running || S.startCheckRequest || S.manualCheck);
     wait.hidden = !running;
-    for (const button of $$("#tab-settings .cred button")) button.disabled = running || savingCredential;
+    for (const form of $$("#tab-settings .cred")) {
+      const stale = form.dataset.conflict || form.dataset.version !== S.st.credential_version;
+      $("[data-account-conflict]", form).hidden = !stale;
+      for (const button of $$("button", form)) {
+        button.disabled = savingCredential || (!button.hasAttribute("data-reload-account") && (running || !!stale));
+      }
+    }
     for (const field of $$("#tab-settings .cred input:not([name=remember])")) field.readOnly = savingCredential;
     for (const field of $$("#tab-settings .cred [name=remember]")) field.disabled = savingCredential || !S.st.keyring;
   }
 
+  async function reloadSharedAccount() {
+    if (savingCredential) return;
+    savingCredential = true;
+    updateCredentialControls();
+    try {
+      await refreshState();
+      if (S.failCount) { toast("연결 후 계정을 다시 불러오세요."); return; }
+      for (const form of $$("#tab-settings .cred")) form.reset();
+      renderSettings();
+      $("#user-shared")?.focus();
+    } finally {
+      savingCredential = false;
+      updateCredentialControls();
+    }
+  }
+
   async function changeCredential(form, clear) {
     if (savingCredential || S.st.engine.running || S.startCheckRequest || S.manualCheck) return;
+    if (form.dataset.conflict || form.dataset.version !== S.st.credential_version) {
+      updateCredentialControls();
+      return;
+    }
     const profile = form.dataset.profile;
     const fields = new FormData(form);
-    const payload = {profile, clear};
+    // Polling can refresh S.st while an older form is still visible.
+    const payload = {profile, clear, credential_version:form.dataset.version};
     if (!clear) {
       payload.username = fields.get("username").trim();
       payload.password = fields.get("password");
@@ -4708,7 +4743,10 @@ ${lines.join("\n\n")}`,[
     try {
       const result = await api("/api/credentials", payload);
       // A device autosave can invalidate the following state refresh.
-      if (result.credentials) S.st.credentials = result.credentials;
+      if (result.credentials) {
+        S.st.credentials = result.credentials;
+        S.st.credential_version = result.credential_version;
+      }
       accountRead++;
       clearAccountReadiness();
       accountReadAt = 0;
@@ -4723,6 +4761,11 @@ ${lines.join("\n\n")}`,[
       }
       toast(result.note || (clear ? "계정을 지웠습니다." : "계정을 저장했습니다. 상단에서 점검을 시작하세요."));
     } catch (e) {
+      if (e.statusCode === "credential_changed") {
+        for (const item of $$("#tab-settings .cred")) {
+          if (item.dataset.version === payload.credential_version) item.dataset.conflict = "true";
+        }
+      }
       toast(e.message);
     } finally {
       savingCredential = false;
@@ -4792,7 +4835,8 @@ ${lines.join("\n\n")}`,[
     for (const form of $$("#tab-settings .cred")) {
       const {username, password, remember} = form.elements;
       if (username.value !== username.defaultValue || password.value || remember.checked !== remember.defaultChecked) {
-        credentials.set(form.dataset.profile, {username:username.value, password:password.value, remember:remember.checked});
+        credentials.set(form.dataset.profile, {username:username.value, password:password.value,
+          remember:remember.checked, version:form.dataset.version, conflict:form.dataset.conflict});
       }
     }
     return {manual:manualEdits(), credentials, remotePassword:$("#mPw")?.value,
@@ -4822,6 +4866,8 @@ ${lines.join("\n\n")}`,[
     for (const form of $$("#tab-settings .cred")) {
       const values = draft.credentials.get(form.dataset.profile);
       if (!values) continue;
+      form.dataset.version = values.version;
+      if (values.conflict) form.dataset.conflict = values.conflict;
       form.elements.username.value = values.username;
       form.elements.password.value = values.password;
       form.elements.remember.checked = values.remember;

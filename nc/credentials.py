@@ -105,6 +105,8 @@ class CredentialStore:
         # deletion. Only this projection describes the current generation.
         self._shared_storage = "missing"
         self._shared_review_revision = 0
+        # Local editor token is independent of collection revisions and model approvals.
+        self._edit_version = uuid4().hex
         self._shared_model_epoch = None
 
     @property
@@ -229,6 +231,7 @@ class CredentialStore:
                 mark = d.get("model_epoch")
                 self._shared_model_epoch = mark if isinstance(mark,str) and re.fullmatch(r"[a-f0-9]{32}",mark) else uuid4().hex
                 self._shared_review_revision += 1
+                self._edit_version = uuid4().hex
                 self._remembered.add(SHARED)
                 self._shared_storage = "saved"
                 redact.set_account(d["u"], d["p"])
@@ -245,6 +248,7 @@ class CredentialStore:
             self._mem[profile] = cred
             self._shared_model_epoch = uuid4().hex
             self._shared_review_revision += 1
+            self._edit_version = uuid4().hex
             self._shared_storage = "unknown" if self._persistent else "session"
             redact.set_account(cred.username, cred.password)   # 장비 출력·로그에 섞인 계정은 **** 로
             if not self._persistent:
@@ -308,6 +312,7 @@ class CredentialStore:
             self._shared_storage = "unknown" if warning else "missing"
             self._shared_model_epoch = None
             self._shared_review_revision += 1
+            self._edit_version = uuid4().hex
             redact.set_account(None, None)
             return warning
 
@@ -335,6 +340,11 @@ class CredentialStore:
         """Opaque credential generation. No username, password or digest."""
         with self._lock:
             return self._shared_model_epoch if self._mem.get(SHARED) else None
+
+    def edit_snapshot(self) -> dict:
+        """Keep the displayed identity and its precondition from the same instant."""
+        with self._lock:
+            return {"credentials": self.status(), "credential_version": self._edit_version}
 
     def status(self) -> dict[str, dict]:
         with self._lock:

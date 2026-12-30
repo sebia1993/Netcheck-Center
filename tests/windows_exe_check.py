@@ -74,7 +74,9 @@ def main():
 
     p, tok = start()
     try:
-        req("/api/credentials", {"profile": "shared", "username": USER, "password": PW, "remember": True}, tok)
+        initial = json.loads(req("/api/state", token=tok))
+        req("/api/credentials", {"profile": "shared", "username": USER, "password": PW, "remember": True,
+                                 "credential_version": initial["credential_version"]}, tok)
         state = json.loads(req("/api/state", token=tok))
         print("계정 상태:", state["credentials"], "keyring:", state["keyring"])
         run = check(tok)
@@ -110,7 +112,8 @@ def main():
         assert set(state["credentials"]) == {"shared"}, "재시작 후 계정이 유지되지 않았습니다"
         run = check(tok)
         assert all(v["connected"] for v in run["devices"].values()), "재시작 후 SSH 접속 실패"
-        req("/api/credentials", {"profile": "shared", "clear": True}, tok)
+        req("/api/credentials", {"profile": "shared", "clear": True,
+                                 "credential_version": state["credential_version"]}, tok)
     finally:
         p.kill(); p.wait()
         (cfg_dir / "config.json").unlink(missing_ok=True)

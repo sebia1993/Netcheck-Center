@@ -1074,7 +1074,8 @@ def evaluate_run(
         expected.update(mem)
         missing = expected.difference(ld["rows"])
         if missing:
-            ld["total_active"] = ld.get("reported_total")
+            if not ld.get("active_mismatch"):
+                ld["total_active"] = ld.get("reported_total")
             ld["missing"] = len(missing)
         member_source = cl.get("membership_source") or cl.get("source")
         load_source = cl.get("load_source") or cl.get("source")
@@ -1162,6 +1163,13 @@ def evaluate_run(
         else:
             res["metrics"]["active"] = lrow["active"]
             res["metrics"]["standby"] = lrow["standby"]
+            mismatch = load.get("active_mismatch")
+            if mismatch:
+                c = check("clients", "Client 분배", "unknown", "합계 불일치 · 분배 확인 불가",
+                          [f"장비 보고 {mismatch['reported']:,}명 · 행 합계 {mismatch['sum']:,}명",
+                           f"Active {lrow['active']:,}명 · Standby {lrow['standby']:,}명"], source=load_source)
+                res["checks"].append({**c, "partial": True})
+                continue
             others = [v["active"] for k, v in load["rows"].items() if k != ip]
             if load.get("missing"):
                 count = len(others)
@@ -1223,6 +1231,7 @@ def evaluate_run(
             "mm_up": sum(1 for c in mem if c["mm_status"] == "Up"),
             "leader": next((c["name"] for c in mem if c["role"] == "Leader"), ""),
             "total_active": g["load"].get("total_active") if g["load"]["rows"] else None,
+            **({"active_mismatch": g["load"]["active_mismatch"]} if g["load"].get("active_mismatch") else {}),
             "model": next((c["model"] for c in mem if c["model"]), ""),
             "standalone": bool(mem) and all(d.get("site") == "개발망" for d in devices
                                             if d["role"] == "WLC" and d.get("cluster", "") == gname),

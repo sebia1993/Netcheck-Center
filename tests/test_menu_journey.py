@@ -391,6 +391,32 @@ class MenuJourney(unittest.TestCase):
         expect(page.locator("#drawerTitle")).to_contain_text("WLC-OUT-03")
         self.assertFalse(self.errors)
 
+    def test_impossible_client_total_shows_both_counts_and_pending_recovery(self):
+        from playwright.sync_api import expect
+        from tests.product_browser import acceptance_screen
+
+        original = self.engine.driver._aruba
+        def load(device_id, device, command):
+            if device.get("cluster") == "IN" and command == "show lc-cluster load distribution client":
+                rows = [f"198.51.100.1{i}  {n}  30" for i, n in enumerate((5, 100, 100, 100), 1)]
+                return "\n".join(rows + [f"Total: Active Clients {reported}"])
+            return original(device_id, device, command)
+
+        with patch.object(self.engine.driver, "_aruba", load):
+            for reported in (305, 0):
+                self.assertIsNotNone(self.engine.run_blocking("manual"))
+        page = self._open(False, self.store.vrrp_unacked())
+        page.locator('.tabs [data-tab="cluster"]').click()
+        group = page.locator("#tab-cluster .group").filter(has_text="WLC IN 클러스터")
+        expect(group.locator(".stat").first).to_contain_text("확인 불가")
+        expect(group).to_contain_text("합계 불일치 · 장비 보고 0명 / 행 합계 305명")
+        expect(group.locator('tr[data-dev="wlc1"]')).to_contain_text("복구 미확인")
+        self._width(page)
+        page.set_viewport_size({"width": 1280, "height": 900})
+        group.evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
+        acceptance_screen(page, "wlc-total-mismatch.png")
+        self.assertFalse(self.errors)
+
     def test_partial_cluster_and_missing_admin_evidence_on_remote(self):
         from playwright.sync_api import expect
         from tests.product_browser import acceptance_screen

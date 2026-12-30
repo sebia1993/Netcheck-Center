@@ -877,6 +877,10 @@ def parse_load_distribution(text: str) -> dict[str, Any]:
             if a is not None and s is not None:
                 rows[m.group(1)] = {"active": a, "standby": s}
     computed = sum(r["active"] for r in rows.values())
+    # Unlisted peers can make the reported total larger, never smaller.
+    if total is not None and total < computed:
+        return {"rows": rows, "total_active": None, "reported_total": total,
+                "active_mismatch": {"reported": total, "sum": computed}}
     return {"rows": rows, "total_active": total if total is not None else computed,
             "reported_total": total}
 

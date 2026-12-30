@@ -156,6 +156,7 @@ def exercise(browser, exe, root, sha, switch):
             assert initial["switch_registration_available"] is True and not initial["config"]["devices"]
             assert not initial["credentials"], "Fresh runner unexpectedly has an existing saved account."
             assert page.request.post(origin+"/api/credentials",headers=headers,data={
+                "credential_version":initial["credential_version"],
                 "profile":"shared","username":switch.user,"password":switch.pw,"remember":False}).ok
             page.get_by_role("tab",name="설정",exact=True).click()
             opener = page.locator("#addDev")
