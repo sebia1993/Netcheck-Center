@@ -71,6 +71,63 @@ jobs:
           python -m pip check
           if ($LASTEXITCODE -ne 0) { throw "패키지 의존성 확인 실패: $LASTEXITCODE" }
 
+      - name: 이전 ZIP 이관 시험에 사용할 v1.9.1 소스 고정
+        uses: actions/checkout@v4
+        with:
+          ref: b6709c14d68f7db534431a8370cfccd803188421
+          path: legacy-zip-source
+          persist-credentials: false
+
+      - name: Windows 설치 도구 확인
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path -LiteralPath $compiler)) {
+            $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+            Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
+            if ((Get-FileHash -LiteralPath $setup).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw 'Inno Setup installer digest mismatch' }
+            $proc = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS' -WindowStyle Hidden -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Inno Setup installation failed: $($proc.ExitCode)" }
+          }
+          if (!(Test-Path -LiteralPath $compiler)) { throw 'Inno Setup 6 compiler missing' }
+
+      - name: 이전 설치 시험본과 최종 단일 EXE 빌드
+        shell: pwsh
+        run: |
+          # The initial installed release has no earlier public installer. Give
+          # the fixture a distinct, lower embedded version and never publish it.
+          ./tools/build_exe.ps1 -SkipInstall -BuildOnly -Installed -PreviousFixtureVersion "1.9.99"
+          ./tools/build-installer.ps1 -Payload dist/NetcheckCenter -OutputDirectory previous-fixture
+          ./tools/build_exe.ps1 -SkipInstall -BuildOnly -Installed
+          ./tools/build-installer.ps1 -Payload dist/NetcheckCenter -OutputDirectory installer-output
+
+      - name: 별도 일반 사용자로 실제 설치·브라우저·업데이트·제거 범위 시험
+        id: installed_lifecycle
+        shell: pwsh
+        run: |
+          python -m venv --system-site-packages .installer-venv
+          if ($LASTEXITCODE -ne 0) { throw "설치본 시험 환경 생성 실패" }
+          $env:PATH = "$PWD\.installer-venv\Scripts;$env:PATH"
+          python -m pip install -r requirements-test.txt
+          if ($LASTEXITCODE -ne 0) { throw "설치본 시험 도구 준비 실패" }
+          ./tools/test_installer_as_user.ps1 -Installer installer-output/NetcheckCenter.exe -Previous previous-fixture/NetcheckCenter.exe -Output installed-lifecycle.json
+          $proof = Get-Content -LiteralPath installed-lifecycle.json -Raw | ConvertFrom-Json
+          $candidate = Get-Content -LiteralPath installer-output/NetcheckCenter.build.json -Raw | ConvertFrom-Json
+          if ($proof.ok -isnot [bool] -or !$proof.ok -or $proof.commit -cne $env:GITHUB_SHA -or
+              $proof.version -cne $candidate.version -or $proof.sha256 -cne $candidate.sha256 -or
+              (Get-FileHash installer-output/NetcheckCenter.exe).Hash -cne $proof.sha256) {
+            throw "설치 시험 및 게시 대상 EXE가 일치하지 않습니다."
+          }
+
+      - name: 설치 검증 기록 보관
+        if: ${{ always() && steps.installed_lifecycle.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetcheckCenter_installed_evidence
+          path: installed-lifecycle.json
+          if-no-files-found: warn
+          retention-days: 3
+
       - name: 프런트엔드 상태 회귀 테스트
         shell: pwsh
         run: |
@@ -443,60 +500,6 @@ jobs:
             scheduler_interruption.log
             scheduler_interruption_evidence.json
           if-no-files-found: error
-          retention-days: 3
-
-      - name: 이전 ZIP 이관 시험에 사용할 v1.9.1 소스 고정
-        uses: actions/checkout@v4
-        with:
-          ref: b6709c14d68f7db534431a8370cfccd803188421
-          path: legacy-zip-source
-          persist-credentials: false
-
-      - name: Windows 설치 도구 확인
-        shell: pwsh
-        run: |
-          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-          if (!(Test-Path -LiteralPath $compiler)) {
-            $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
-            Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
-            if ((Get-FileHash -LiteralPath $setup).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw 'Inno Setup installer digest mismatch' }
-            $proc = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS' -WindowStyle Hidden -Wait -PassThru
-            if ($proc.ExitCode -ne 0) { throw "Inno Setup installation failed: $($proc.ExitCode)" }
-          }
-          if (!(Test-Path -LiteralPath $compiler)) { throw 'Inno Setup 6 compiler missing' }
-
-      - name: 이전 설치 시험본과 최종 단일 EXE 빌드
-        shell: pwsh
-        run: |
-          # The initial installed release has no earlier public installer. Give
-          # the fixture a distinct, lower embedded version and never publish it.
-          ./tools/build_exe.ps1 -SkipInstall -BuildOnly -Installed -PreviousFixtureVersion "1.9.99"
-          ./tools/build-installer.ps1 -Payload dist/NetcheckCenter -OutputDirectory previous-fixture
-          ./tools/build_exe.ps1 -SkipInstall -BuildOnly -Installed
-          ./tools/build-installer.ps1 -Payload dist/NetcheckCenter -OutputDirectory installer-output
-
-      - name: 별도 일반 사용자로 실제 설치·브라우저·업데이트·제거 범위 시험
-        id: installed_lifecycle
-        shell: pwsh
-        run: |
-          python -m pip install -r requirements-test.txt
-          if ($LASTEXITCODE -ne 0) { throw "설치본 시험 도구 준비 실패" }
-          ./tools/test_installer_as_user.ps1 -Installer installer-output/NetcheckCenter.exe -Previous previous-fixture/NetcheckCenter.exe -Output installed-lifecycle.json
-          $proof = Get-Content -LiteralPath installed-lifecycle.json -Raw | ConvertFrom-Json
-          $candidate = Get-Content -LiteralPath installer-output/NetcheckCenter.build.json -Raw | ConvertFrom-Json
-          if ($proof.ok -isnot [bool] -or !$proof.ok -or $proof.commit -cne $env:GITHUB_SHA -or
-              $proof.version -cne $candidate.version -or $proof.sha256 -cne $candidate.sha256 -or
-              (Get-FileHash installer-output/NetcheckCenter.exe).Hash -cne $proof.sha256) {
-            throw "설치 시험 및 게시 대상 EXE가 일치하지 않습니다."
-          }
-
-      - name: 설치 검증 기록 보관
-        if: ${{ always() && steps.installed_lifecycle.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: NetcheckCenter_installed_evidence
-          path: installed-lifecycle.json
-          if-no-files-found: warn
           retention-days: 3
 
       - name: 검증한 Windows 배포본과 빌드 정보 보관

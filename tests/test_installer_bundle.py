@@ -22,6 +22,16 @@ SCRIPT = ROOT / "tools" / "build-installer.ps1"
 
 
 class InstalledChecks(unittest.TestCase):
+    def test_uninstall_evidence_does_not_publish_arbitrary_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = pathlib.Path(tmp)
+            (folder / "unins000.exe").touch()
+            (folder / "local-name").mkdir()
+            (folder / "local-name" / "private.txt").touch()
+            (folder / "local-name" / "example.pyc").touch()
+            self.assertEqual(lifecycle.remaining_files(folder),
+                             {"unins000.exe": 1, "directory": 1, "other": 1, "bytecode": 1})
+
     def test_tray_fallback_requires_confirmed_absent_or_foreign_shell(self):
         mode = lifecycle.tray_mode
         self.assertEqual(mode(None, [], False), "no-shell-interactive-test-required")

@@ -214,6 +214,19 @@ def rows(db):
         return conn.execute("select count(*) from runs").fetchone()[0]
 
 
+def remaining_files(folder):
+    """Summarize only known installer files. Never publish user paths or names."""
+    counts = {}
+    for root, dirs, files in os.walk(folder):
+        for name in dirs + files:
+            label = name if name in {"_internal", "netcheck-incomplete.flag", "netcheck-installed.json",
+                                     "__pycache__", "unins000.exe", "unins000.dat", "NetcheckCenter.exe",
+                                     "base_library.zip", "build-info.json", "netcheck.log"} else (
+                "directory" if name in dirs else "bytecode" if name.endswith(".pyc") else "other")
+            counts[label] = counts.get(label, 0) + 1
+    return counts
+
+
 def tray_mode(shell_pid, foreign_explorers, registered):
     """A missing icon on the test user's own taskbar is always an error."""
     check(type(registered) is bool, "missing tray status")
@@ -250,7 +263,12 @@ class Lifecycle:
     def run(self, *command, background=False):
         proc = subprocess.Popen([str(v) for v in command], env=self.env, cwd=self.o.output.parent)
         if not background:
-            check(proc.wait(120) == 0, "application command returned nonzero")
+            code = proc.wait(120)
+            if code:
+                role = ("previous" if command[0] == self.o.previous else
+                        "candidate" if command[0] == self.o.installer else "helper")
+                self.proof["command_failure"] = dict(role=role, code=code, silent="/VERYSILENT" in command)
+                raise AssertionError("application command returned nonzero")
         return proc
 
     def verify(self, version):
@@ -321,6 +339,14 @@ class Lifecycle:
         check(code == 0, "uninstaller failed")
         wait_for(lambda: not self.exe.exists() and version_registered() is None and
                  all(not link.exists() for link in self.links), "incomplete program removal")
+        # Wait for the temporary uninstaller too. The launcher correctly refuses
+        # unknown directory contents. Never delete leftovers from the test.
+        try:
+            wait_for(lambda: not self.folder.exists() or not any(self.folder.iterdir()),
+                     "installation directory not empty", 20)
+        except AssertionError:
+            self.proof["removal_failure"] = {"mode": mode, "remaining": remaining_files(self.folder)}
+            raise
 
     def first_install(self):
         verify_windowed(self.o.installer)
