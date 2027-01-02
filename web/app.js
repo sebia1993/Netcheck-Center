@@ -715,7 +715,7 @@
     const changes = [], errors = [];
     const rows = devTrs(), conflicts = new Map();
     const numbered = new Map(rows.filter(tr => !isEmptyTemplate(tr)).map((tr, i) => [tr, i + 1]));
-    let legacy = 0;
+    let legacy = 0, untyped = false;
     for (const [address, group] of addressGroups(rows, rowAddress)) {
       if (group.length < 2) continue;
       const added = group.some(tr => {
@@ -741,15 +741,20 @@
       const missing = !host && (old || (!tr.dataset.slot && $("[data-f=enabled]",tr).checked));
       const message = $("[data-address-note]", tr);
       const duplicate = conflicts.get(tr);
+      const role = $("[data-f=role]", tr);
+      if (!role.value) {
+        role.setAttribute("aria-invalid", "true");
+        untyped = true;
+      }
       message.id = "address-note-" + tr.dataset.rowKey;
       field.setAttribute("aria-describedby", message.id);
       field.setAttribute("aria-label", ($("[data-f=name]", tr).value.trim() || "새 장비") + " 접속 IP");
       field.setAttribute("aria-invalid", String(!!(invalid || missing || duplicate)));
-      tr.classList.toggle("row-err", !!(invalid || missing || duplicate));
+      tr.classList.toggle("row-err", !!(invalid || missing || duplicate || !role.value));
       message.hidden = !invalid && !missing && !changed && !duplicate;
       message.textContent = invalid ? "올바른 IP 또는 호스트명을 입력하세요." :
         missing ? "IP 입력 중" : duplicate ? duplicate.text : changed ? old + " → " + host : "";
-      if (invalid || missing || duplicate?.added) errors.push({tr, missing, old, duplicate});
+      if (invalid || missing || duplicate?.added || !role.value) errors.push({tr, missing, old, duplicate});
       if (changed) {
         changes.push({tr, old, host});
         const undo = document.createElement("button");
@@ -770,6 +775,7 @@
       const first = errors[0];
       note.textContent = "장비 목록 전체 저장 보류 · " + errors.length + "행 확인 필요" +
         (first.duplicate ? " · " + first.duplicate.text : "") +
+        (untyped ? " · 새 장비의 구분 선택 필요" : "") +
         (first.missing && first.old ? " · IP 입력 중 · 이전 주소 유지" : "");
     } else if (showNotice && changes.length) {
       note.textContent = "기존 주소 변경 " + changes.length + "대 · 주소 변경 적용 시 새 장비로 등록되어 비교 기준이 달라집니다.";
@@ -4197,7 +4203,7 @@ ${lines.join("\n\n")}`,[
         <span id="accountFilterEmpty" class="note" role="status" hidden>해당하는 장비가 없습니다.</span>
         <datalist id="clusterNames"><option value="IN"><option value="OUT"></datalist>
         <div id="bulkBox" class="bulk" hidden>
-          <label for="bulkText">한 줄에 장비 한 대씩 구분(백본/MM/WLC), 이름, IP, WLC 클러스터(IN/OUT)를 붙여넣으세요. SSH 22번을 사용합니다. 같은 IP의 장비는 갱신됩니다. 잘못된 IP가 있으면 전체 저장을 보류합니다.</label>
+          <label for="bulkText">한 줄에 장비 한 대씩 구분(백본/MM/WLC), 이름, IP, WLC 클러스터(IN/OUT)를 붙여넣으세요. SSH 22번을 사용합니다. 같은 IP의 장비는 갱신됩니다. 기존 장비는 IP 뒤에 IN/OUT을 적을 때만 소속이 바뀝니다. 잘못된 IP가 있으면 전체 저장을 보류합니다.</label>
           <textarea class="input mono" id="bulkText" rows="7" spellcheck="false" placeholder="백본	백본 1호기	10.10.0.1&#10;MM	MM-01	10.10.1.10&#10;WLC	WLC-IN-01	10.10.2.11	IN&#10;WLC	WLC-OUT-01	10.10.3.11	OUT&#10;서울 백본	10.20.0.1&#10;태평 백본	10.30.0.1"></textarea>
           <div id="pasteRoles"></div>
           <div class="actions" style="justify-content:flex-start;margin-top:8px"><button class="btn small primary" id="bulkApply">목록 적용</button><button type="button" class="btn small" id="pasteClose">입력 취소</button><span class="note" id="bulkNote" role="status"></span></div>
@@ -4366,12 +4372,13 @@ ${lines.join("\n\n")}`,[
       const labels = fields.slice(0,index);
       const roleTokens = labels.filter(s => /^(백본|BB|backbone|MM|mobility|WLC|컨트롤러|controller)$/i.test(s));
       const roles = new Set(roleTokens.map(s => /^(백본|BB|backbone)$/i.test(s) ? "BB" : /^(MM|mobility)$/i.test(s) ? "MM" : "WLC"));
-      const clusters = new Set(fields.filter(s => /^(IN|OUT)$/i.test(s)).map(s => s.toUpperCase()));
+      const clusters = new Set((same ? tail : fields).filter(s => /^(IN|OUT)$/i.test(s)).map(s => s.toUpperCase()));
       if (roles.size > 1 || clusters.size > 1) return {error:"한 장비에 서로 다른 구분이나 클러스터가 입력되었습니다."};
       const roleTok = roleTokens[0];
       const roleIndex = labels.indexOf(roleTok);
-      const name = labels.filter((s, i) => i !== roleIndex && !/^(IN|OUT)$/i.test(s)).join(" ");
-      const clusterToken = tail.find(s => /^(IN|OUT)$/i.test(s)) || (line.match(/(?:^|[\s,;\t-])(IN|OUT)(?=$|[\s,;\t-])/i) || [])[1];
+      const name = labels.filter((s, i) => i !== roleIndex && (same || !/^(IN|OUT)$/i.test(s))).join(" ");
+      const clusterToken = tail.find(s => /^(IN|OUT)$/i.test(s)) ||
+        (!same && (line.match(/(?:^|[\s,;\t-])(IN|OUT)(?=$|[\s,;\t-])/i) || [])[1]);
       // 현장명은 장비 이름에도 쓰인다. 기본 양식은 전체 이름으로만 식별한다.
       const templateName = labels.slice(roleIndex === 0 ? 1 : 0).join(" ").toLowerCase();
       const fx = fixedDevs().find(f => f.name.toLowerCase() === templateName);
@@ -4399,7 +4406,7 @@ ${lines.join("\n\n")}`,[
       $("#pasteRoles").replaceChildren();
       $("#bulkNote").textContent = "";
     });
-    $("#bulkApply").addEventListener("click", () => {
+    $("#bulkApply").addEventListener("click", async () => {
       const input = $("#bulkText"), note = $("#bulkNote"), body = $("#devBody");
       const choices = new Map($$("#pasteRoles select").map(el => [Number(el.dataset.line), el.value]));
       const ambiguous = [];
@@ -4444,6 +4451,21 @@ ${lines.join("\n\n")}`,[
         $$("#pasteRoles select").find(el => !el.value)?.focus();
         return;
       }
+      const moves = [];
+      for (const {tr, host, cluster} of devices) {
+        if (!tr?.dataset.id || !cluster || tr.dataset.slot) continue;
+        const before = $("[data-f=cluster]",tr).value.trim();
+        if (before === cluster || !$("[data-f=cluster_primary]",tr).checked) continue;
+        moves.push(host + " · " + (before || "미지정") + " → " + cluster);
+      }
+      if (moves.length) {
+        const edit = deviceEdit;
+        const accepted = await choose("대표 WLC 소속을 변경할까요?\n" + moves.join("\n"), [
+          {label:"취소",value:false,initial:true}, {label:"소속 변경 적용",value:true,primary:true}
+        ]);
+        if (!accepted) return;
+        if (!body.isConnected || deviceEdit !== edit) { toast("장비 목록이 변경되었습니다. 다시 확인하세요."); return; }
+      }
       $("#pasteRoles").replaceChildren();
       for (const {host, tr, role, name, cluster} of devices) {
         if (!tr) {
@@ -4471,9 +4493,10 @@ ${lines.join("\n\n")}`,[
       $("#bulkBox").hidden = true;
       $("#accountFilter").value = "all";
       const body = $("#devBody");
-      body.insertAdjacentHTML("beforeend", devRow({ id: "", name: "", role: "WLC", host: "", port: 22, protocol: "ssh", enabled: true, cluster_primary: false }, body.children.length, null));
+      body.insertAdjacentHTML("beforeend", devRow({ id: "", name: "", role: "", host: "", port: 22, protocol: "ssh", enabled: false, cluster_primary: false }, body.children.length, null));
       bindDevRows(); deviceEdit++; S.devDirty = true;
       renderDeviceAccountStates();
+      reviewAddresses();
       const tr = body.lastElementChild;
       tr.scrollIntoView({ behavior: "smooth", block: "center" });
       $("[data-f=role]", tr).focus();
@@ -4544,7 +4567,7 @@ ${lines.join("\n\n")}`,[
     </td>`;
   }
 
-  const deviceNameExample = role => ({BB:"예: 백본 3호기", MM:"예: MM-01", WLC:"예: WLC-IN-01"})[role];
+  const deviceNameExample = role => ({BB:"예: 백본 3호기", MM:"예: MM-01", WLC:"예: WLC-IN-01"})[role] || "장비 이름";
   function deviceBaseline(id, time) {
     if (!id || !time) return '<span class="note">기준값 · 첫 점검 후 생성</span>';
     return `<button type="button" class="btn small ghost" data-reset="${esc(id)}" title="저장 ${full(time)}">기준값 다시 잡기</button>`;
@@ -4674,7 +4697,9 @@ ${lines.join("\n\n")}`,[
   function devRow(d, i, btime) {
     return `<tr data-row-key="${esc(d.row_key || ++rowRenderSeq)}" data-id="${esc(d.id)}" data-device-type="${esc(d.device_type || "")}">
       ${targetCell(d)}
-      <td><select class="input" data-f="role">${["BB", "MM", "WLC"].map((r) => `<option value="${r}" ${d.role === r ? "selected" : ""}>${ROLE[r]}</option>`).join("")}</select></td>
+      <td><select class="input" data-f="role" aria-label="장비 구분" required>
+        ${d.role ? "" : '<option value="" disabled selected>구분 선택</option>'}
+        ${["BB", "MM", "WLC"].map((r) => `<option value="${r}" ${d.role === r ? "selected" : ""}>${ROLE[r]}</option>`).join("")}</select></td>
       <td><input class="input" data-f="name" value="${esc(d.name)}" placeholder="${deviceNameExample(d.role)}" ${d.restore_detected_hostname ? 'data-restore-detected="1"' : ""}></td>
       ${deviceFields(d,btime)}</tr>`;
   }
@@ -4770,8 +4795,9 @@ ${lines.join("\n\n")}`,[
       if (pick.checked) count++;
       if (!tr.hidden) visible++;
       control.parentElement.hidden = selecting;
-      control.disabled = busy || deviceSaving;
-      control.nextElementSibling.textContent = control.checked ? "포함" : "제외";
+      const needsRole = !$("[data-f=role]",tr).value;
+      control.disabled = busy || deviceSaving || needsRole;
+      control.nextElementSibling.textContent = needsRole ? "대기" : control.checked ? "포함" : "제외";
     }
     $("#bulkDelete").textContent = `선택한 ${count}대 삭제`;
     $("#bulkDelete").disabled = !count || busy || deviceSaving;
@@ -4902,7 +4928,13 @@ ${lines.join("\n\n")}`,[
         $("[data-transport]",tr).textContent = connectionLabel(proto.value,port.value);
       };
       function showRole() {
+        const chosen = tr.dataset.role === "" && !!role.value;
         tr.dataset.role = role.value;
+        if (role.value) role.removeAttribute("aria-invalid");
+        if (chosen) {
+          control.checked = true;
+          updateRosterControls();
+        }
         if (!tr.dataset.slot) $("[data-f=name]",tr).placeholder = deviceNameExample(role.value);
         const rd = $("[data-f=cluster_primary]", tr), cl = $("[data-f=cluster]", tr);
         rd.disabled = cl.disabled = !!tr.dataset.slot || role.value !== "WLC";

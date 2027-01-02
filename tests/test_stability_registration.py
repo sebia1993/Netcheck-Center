@@ -120,6 +120,59 @@ class StabilityRegistration(unittest.TestCase):
         page.locator("#bulkDev").click()
         return f.engine.cfg, page, writes
 
+    def test_manual_device_waits_for_role_before_autosave(self):
+        from playwright.sync_api import expect
+        cfg, page, writes = self._paste_fixture([])
+        page.locator("#pasteClose").click()
+        page.locator("#addDev").click()
+        page.locator("#addManual").click()
+        draft = page.locator('#devBody tr[data-id=""]:not(.fixed-row)').last
+        role = draft.locator("[data-f=role]")
+        expect(role).to_be_focused()
+        draft.locator("[data-f=name]").fill("백본 2호기")
+        draft.locator("[data-f=host]").fill("192.0.2.20")
+        page.wait_for_timeout(1550)  # Cross the device autosave deadline.
+        self.assertEqual(writes, [])
+        self.assertEqual(cfg.get()["devices"], [])
+        page.get_by_role("tab", name="장비 현황").click()
+        page.get_by_role("tab", name="설정").click()
+        expect(role).to_have_value("")
+        expect(role).to_have_attribute("aria-invalid", "true")
+        expect(draft.locator("[data-f=enabled]")).to_be_disabled()
+        expect(draft.locator("[data-f=enabled]")).not_to_be_checked()
+        expect(page.locator("#devAutoNote")).to_contain_text("구분 선택")
+        draft.scroll_into_view_if_needed()
+        acceptance_screen(page, "manual-role-required.png")
+        role.select_option("BB")
+        expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨", timeout=10000)
+        self.assertEqual(len(writes), 1)
+        saved, = cfg.get()["devices"]
+        self.assertEqual((saved["role"], saved["host"], saved["enabled"]), ("BB", "192.0.2.20", True))
+
+    def test_paste_wlc_name_does_not_move_existing_primary(self):
+        from playwright.sync_api import expect
+        cfg, page, writes = self._paste_fixture([
+            dict(id="w1", role="WLC", host="192.0.2.10", name="기존 장비", cluster="OUT", cluster_primary=True),
+            dict(id="w2", role="WLC", host="192.0.2.11", name="외부망 2호기", cluster="OUT")])
+        field, apply = page.locator("#bulkText"), page.locator("#bulkApply")
+        field.fill("WLC WLC-IN-01 192.0.2.10")
+        apply.click()
+        expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+        saved = cfg.get()["devices"][0]
+        self.assertEqual((saved["name"],saved["cluster"],saved["cluster_primary"]), ("WLC-IN-01","OUT",True))
+        field.fill("WLC WLC-IN-01 192.0.2.10 IN")
+        apply.click()
+        preview = page.locator(".choose")
+        expect(preview).to_contain_text("OUT → IN")
+        preview.get_by_text("취소", exact=True).click()
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(cfg.get()["devices"][0], saved)
+        apply.click()
+        preview.get_by_text("소속 변경 적용", exact=True).click()
+        expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(cfg.get()["devices"][0]["cluster"], "IN")
+
     def test_paste_errors_keep_all_rows_unchanged_and_retain_input(self):
         from playwright.sync_api import expect
         cfg, page, writes = self._paste_fixture([
