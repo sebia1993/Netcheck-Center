@@ -145,8 +145,13 @@ def save_synthetic_alias_roster(path, configuration, saved_id):
                                     comware_name="sysname BB-3")
     assert (observed.hostname, observed.model_name) == (DISPLAY_ALIAS["detected_hostname"],
                                                        DISPLAY_ALIAS["detected_model_label"])
-    path.write_text(json.dumps(configuration), encoding="utf-8")
-    ConfigStore(path).save(configuration, _reviewed_display=(saved_id,observed))
+    seed = dict(configuration, devices=[
+        {k: v for k, v in row.items() if k not in ("detected_hostname", "detected_model_label")}
+        for row in configuration["devices"]])
+    path.write_text(json.dumps(seed), encoding="utf-8")
+    saved = ConfigStore(path).save(seed, _refreshed_display=(saved_id, observed))
+    target = next(d for d in saved["devices"] if d["id"] == saved_id)
+    assert all(target[k] == v for k, v in DISPLAY_ALIAS.items())
 
 def provision_reviewed_fixture_overrides(cfg, target, store, creds):
     """Fixture-only admission: known synthetic transcript, production receipts."""

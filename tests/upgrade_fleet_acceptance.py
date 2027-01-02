@@ -334,9 +334,13 @@ def worker(tree, state, phase):
         default=capture()
         snapshot = prior or store.get_run(default["id"])
         raw_history = json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode()
-        rendered = render(snapshot, "fixture")
         if phase == "old":
-            rendered = expected_legacy_html(rendered, snapshot)
+            # v1.6.20 needs an explicit title. This archived run has no saved
+            # site; expect the missing-site label, keeping the full HTML hash.
+            assert "site_name" not in snapshot["summary"]
+            rendered = expected_legacy_html(render(snapshot, "당시 사업장명 미기록"), snapshot)
+        else:
+            rendered = render(snapshot, "fixture")
         report={"default":default,"config":{k:before_config[k] for k in ("schedule","thresholds")},
                 "ids":[d["id"] for d in cfg.get()["devices"]], "prior":prior["id"] if prior else None,
                 "legacy_history":sha256(raw_history).hexdigest(),
