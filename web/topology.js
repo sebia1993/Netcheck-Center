@@ -232,7 +232,8 @@
       // Count only coordinates actually used. An invalid stored position can fall back to a free grid slot.
       const manual=rows.filter(d=>stored[d.id] && pos[d.id]===stored[d.id]).length;
       const placement=!manual?"자동 배치":manual===rows.length?"사용자 배치":`사용자 배치 ${manual}대 · 자동 배치 ${rows.length-manual}대`;
-      const scope=cp("span",`표시 ${rows.length}대${rows.length?" · "+placement:""}`);
+      const areaName=shown.find(a=>a.id===area)?.name||"선택 영역";
+      const scope=cp("span",`구성도만 · ${areaName} ${rows.length}대${rows.length?" · "+placement:""}`);
       scope.className="map-scope";
       scope.title="구성도는 등록된 소속과 화면 배치를 표시합니다. 실제 설치 위치와 다를 수 있습니다.";
       buttons.append(scope);

@@ -939,7 +939,8 @@ details.logs summary { cursor: pointer; color: var(--muted); }
 }
 
 /* Area cards use the application's configured diagram, never geolocation. */
-.map-scope { color:var(--ink-2); font-size:12px; margin-left:auto; }
+.map-scope { color:var(--ink-2); font-size:12px; margin-left:auto; overflow-wrap:anywhere; }
+.status-selection strong { overflow-wrap:anywhere; }
 .area-overview { margin-top:16px; font-size:12px; }
 .area-overview > strong { color:var(--ink-2); font-weight:650; }
 .area-choices { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,188px),1fr)); gap:9px; margin-top:7px; }

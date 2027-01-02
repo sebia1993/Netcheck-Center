@@ -1777,6 +1777,7 @@
     $("#fleetScope").textContent = selected
       ? `${S.runSelection ? "이전 결과" : selected.trigger === "device-recheck" ? "단독 재점검" : historicalRun() ? "선택한 점검" : "최근 점검"} #${selected.id} · ${selected.summary?.total_devices ?? Object.keys(selected.devices || {}).length}대`
         + (!active.length && selected.started ? ` · 측정 ${full(selected.started)}` : "")
+        + (selected.trigger === "device-recheck" ? "" : " · 전체 영역")
       : failedFleetDetail() ? "장비별 상세 조회 실패" : `첫 점검 대상 ${active.length}대`;
     roster.hidden = !show;
     const local = !REMOTE && !S.st.engine.demo;
@@ -1834,7 +1835,10 @@
     $("#searchTools").hidden = !all.length && !query;
     $("#clearSearch").hidden = !query;
     $("#searchCount").textContent = query ? `검색 결과 ${devs.length}대` : "";
-    const filterBar = filtered ? `<div class="status-selection"><strong>${LV[filtered]} ${matches.length}대</strong>
+    // A map area never narrows the saved run. Use only recorded site names here.
+    const oneSite = filtered && matches[0]?.site && matches.every(d => d.site === matches[0].site);
+    const subset = filtered && S.run.trigger !== "device-recheck" ? `전체 ${all.length}대 중 ` : "";
+    const filterBar = filtered ? `<div class="status-selection"><strong>${subset}${LV[filtered]} ${matches.length}대${oneSite ? " · " + esc(matches[0].site) : ""}</strong>
       <button class="btn small" id="clearDeviceFilter">${query ? "상태 필터 해제" : `전체 ${all.length}대 보기`}</button>
       ${S.previousDeviceSearch ? `<button class="btn small" id="restoreDeviceSearch" title="${esc(S.previousDeviceSearch)}">${esc(fitName(S.previousDeviceSearch, 15))} 검색 복원</button>` : ""}</div>` : "";
     if (query && !devs.length && (all.length || S.run)) {

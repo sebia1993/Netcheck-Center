@@ -62,6 +62,28 @@ class SearchRefreshBrowser(LocalFixture):
             self.assertTrue(workbook["요약"][cell].value.startswith("서초센터"))
         self.assertEqual(self.errors, [])
 
+    def test_map_selection_does_not_conceal_a_fault_at_another_site(self):
+        from playwright.sync_api import expect
+
+        self.engine.driver.index = 17
+        for index in range(4):
+            self.engine.run_blocking("auto", now=time.time() - (3 - index) * 3600 - 35)
+        page = self.open_page()
+        page.get_by_role("button", name="장애 1대 보기").click()
+        page.get_by_role("button", name="개발망 6대 정상 6").click()
+        expect(page.locator("#topo .map-scope")).to_contain_text("구성도만 · 개발망 6대")
+        expect(page.locator("#fleetScope")).to_contain_text("전체 영역")
+        expect(page.locator(".status-selection strong")).to_have_text("전체 22대 중 장애 1대 · 서초")
+        rows = page.locator("#deviceList .row[data-dev]")
+        expect(rows).to_have_count(1)
+        expect(rows).to_have_attribute("data-dev", "bb3")
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        page.get_by_role("button", name="전체 22대 보기").click()
+        expect(rows).to_have_count(22)
+        expect(page.locator("#topo .net-top-canvas [data-device]")).to_have_count(6)
+        self.assertEqual(self.errors, [])
+
     def test_latest_fleet_refresh_reapplies_search_until_explicit_clear(self):
         from playwright.sync_api import expect
 
