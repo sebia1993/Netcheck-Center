@@ -39,7 +39,7 @@ def main():
         "tests.test_driver_review_integration.DriverIntegration.test_actual_product_browser_local_owner",
     ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    expected = 133
+    expected = 145
     if result.testsRun != expected or result.skipped:
         print(f"Invalid coverage: expected {expected} executed with zero skipped; "
               f"ran {result.testsRun}, skipped {len(result.skipped)}.", file=sys.stderr)
