@@ -124,6 +124,30 @@ class ClusterOverviewTests(TestCase):
         run["summary"]["cluster"][0]["active"] = None
         self.assertEqual(cluster_overview(run), view)
 
+    def test_reported_total_and_ambiguous_roles_in_both_exports(self):
+        run = snapshot(5000, 219)
+        group = run["summary"]["clusters"][0]
+        group["distribution_gap"] = {"observed": 1, "expected": 2, "missing": ["198.51.100.99"],
+                                     "unregistered": ["198.51.100.99"]}
+        group["leaders"] = ["WLC-1", "198.51.100.99"]
+        group.update(previous_source="WLC-1", membership_source="WLC-2")
+        html, sheet = self.reports(run)
+        for label in (html, sheet["A3"].value):
+            self.assertIn("Active Client 5,219명 · 총인원 수집 2/2 · IN 분배 수집 1/2대", label)
+            self.assertIn("198.51.100.99 미수집 (미등록 멤버)", label)
+            self.assertIn("Leader 2대 보고 · 역할 확인 필요 · WLC-1, 198.51.100.99", label)
+            self.assertIn("멤버 조회 장비 변경 · WLC-1 → WLC-2", label)
+
+    def test_legacy_leader_conflict_uses_saved_member_rows_without_rewriting_status(self):
+        run = snapshot(100, 50)
+        rows = run["summary"]["cluster"]
+        rows[0].update(role="Leader", active=50)
+        rows.append({**rows[0], "id": "other", "name": "Other", "ip": "192.0.2.99"})
+        run["summary"]["clusters"][0]["leader"] = "w0"
+        html, sheet = self.reports(run)
+        for label in (html, sheet["A3"].value):
+            self.assertIn("Leader 2대 보고 · 역할 확인 필요 · w0, Other", label)
+
     def test_untrusted_group_label_is_literal_in_both_reports(self):
         run = snapshot()
         name = '=A1 & "<OUT>"'

@@ -391,6 +391,81 @@ class MenuJourney(unittest.TestCase):
         expect(page.locator("#drawerTitle")).to_contain_text("WLC-OUT-03")
         self.assertFalse(self.errors)
 
+    def test_wlc_membership_fallback_is_context_not_a_connection_type_warning(self):
+        from playwright.sync_api import expect
+        from tests.product_browser import acceptance_screen
+
+        original = self.engine.driver._aruba
+
+        def fallback(device_id, device, command):
+            if device.get("cluster") != "IN" or command != "show lc-cluster group-membership":
+                return original(device_id, device, command)
+            if device_id == "wlc1":
+                return "unsupported output"
+            table = ["Type IPv4 Address    Priority Connection-Type STATUS",
+                     "---- --------------- -------- --------------- ------"]
+            for i in range(1, 5):
+                kind, conn = ("self", "N/A") if i == 2 else ("peer", "L2-Connected")
+                role = "Leader" if i == 1 else "Member"
+                ip = f"198.51.100.1{i}"
+                table.append(f"{kind} {ip:<15}      128 {conn:>15} CONNECTED ({role})")
+            return "\n".join(table)
+
+        with patch.object(self.engine.driver, "_aruba", fallback):
+            self.assertIsNotNone(self.engine.run_blocking("manual"))
+        page = self._open(False, self.store.vrrp_unacked())
+        page.locator('.tabs [data-tab="cluster"]').click()
+        group = page.locator("#tab-cluster .group").filter(has_text="WLC IN 클러스터")
+        expect(group).to_contain_text("멤버 조회 장비 변경 · WLC-IN-01 → WLC-IN-02")
+        expect(group).to_contain_text("분배 조회 WLC-IN-01")
+        expect(group.locator(".stat").last).to_contain_text("WLC-IN-01")
+        expect(group.locator("tbody .badge.ok")).to_have_count(4)
+        expect(group).not_to_contain_text("Connection-Type 변화")
+        self._width(page)
+        page.set_viewport_size({"width": 1280, "height": 900})
+        group.evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
+        acceptance_screen(page, "wlc-membership-fallback.png")
+        self.assertFalse(self.errors)
+
+    def test_wlc_conflicting_leaders_and_unregistered_peer_coverage(self):
+        from playwright.sync_api import expect
+        from tests.product_browser import acceptance_screen
+
+        original = self.engine.driver._aruba
+
+        def mixed(device_id, device, command):
+            output = original(device_id, device, command)
+            if device.get("cluster") == "IN":
+                if command == "show lc-cluster group-membership":
+                    output = output.replace("CONNECTED (Member", "CONNECTED (Leader", 1)
+                    output += "\npeer 198.51.100.99       128    L2-Connected CONNECTED (Member)"
+                if command == "show lc-cluster load distribution client":
+                    output = output.split("Total:")[0] + "Total: Active Clients 5000"
+            return output
+
+        with patch.object(self.engine.driver, "_aruba", mixed):
+            self.assertIsNotNone(self.engine.run_blocking("manual"))
+        page = self._open(False, self.store.vrrp_unacked())
+        conflict = "Leader 2대 보고 · 역할 확인 필요 · WLC-IN-01, WLC-IN-02"
+        missing = "198.51.100.99 미수집 (미등록 멤버)"
+        coverage = "총인원 수집 2/2 · IN 분배 수집 4/5대"
+        for detail in (conflict, missing, coverage):
+            expect(page.locator("#verdictMeta")).to_contain_text(detail)
+        self._width(page)
+        page.locator('.tabs [data-tab="cluster"]').click()
+        expect(page.locator("#tab-cluster > .cluster-coverage")).to_contain_text(coverage)
+        group = page.locator("#tab-cluster .group").filter(has_text="WLC IN 클러스터")
+        expect(group.locator(".stat").first).to_contain_text("5,000")
+        expect(group.locator(".stat").last).to_contain_text("역할 확인 필요")
+        expect(group).to_contain_text(conflict)
+        expect(group).to_contain_text(missing)
+        expect(group.locator("tbody tr")).to_have_count(4)
+        self._width(page)
+        page.set_viewport_size({"width": 1280, "height": 1080})
+        group.evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
+        acceptance_screen(page, "wlc-leader-distribution-coverage.png")
+        self.assertFalse(self.errors)
+
     def test_impossible_client_total_shows_both_counts_and_pending_recovery(self):
         from playwright.sync_api import expect
         from tests.product_browser import acceptance_screen

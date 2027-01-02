@@ -2228,6 +2228,7 @@ class Engine:
     @staticmethod
     def _check_changes(prev: dict | None, cur: dict, ts: float) -> list[tuple]:
         """실제 관측으로만 장애를 닫고, 미수집 동안에는 마지막 이상 판정을 이어갑니다."""
+        from .evaluate import check
         from .parsers import interface_event_time, recovery_log
         from .target_history import update_targets
 
@@ -2249,6 +2250,21 @@ class Engine:
             unresolved.update(previous.get("unobserved_issues", {}))
             unresolved.update(previous.get("excluded_history", {}))
             current = {c["key"]: c for c in res["checks"]}
+            # Connectivity and Connection-Type have different evidence. Only
+            # a matching observer/peer reading can settle a type warning. The
+            # synthetic OK is local to history, never an extra visible check.
+            for checks in (previous_checks, current):
+                observed_type = checks.get("cluster", {}).get("observed_type")
+                if observed_type:
+                    checks[observed_type] = {"level": "ok"}
+            legacy = unresolved.get("cluster", {})
+            if legacy.get("summary", "").startswith("Connection-Type 변화:"):
+                # Older warnings had no reliable observer for the baseline.
+                # Retire this comparison without claiming a link recovery.
+                del unresolved["cluster"]
+                res["checks"].append(check("legacy_cluster_type", "이전 연결 방식", "info",
+                                           "이전 비교 기준의 수집 장비를 알 수 없어 복구 미확인",
+                                           [legacy["summary"]]))
             handled = update_targets(device_prev, cur, dev_id, previous_checks, current, ts, events)
             # The single wlog command supplies multiple derived evaluation
             # keys. A deliberately excluded command excludes those historical
@@ -2335,6 +2351,10 @@ class Engine:
                             c.get("evidence") or [], entry, c.get("last_ok"), c.get("since"))
 
                 if old and (level in (None, "info") or (level == "unknown" and old_level in ("warn", "crit"))):
+                    if key.startswith("cluster_type:") and not c:
+                        pending_check = check(key, old["label"], "unknown",
+                                              "같은 수집 장비의 측정값이 없어 복구 미확인", [old["summary"]])
+                        res["checks"].append({**pending_check, "partial": True})
                     # Keep only the fields used on resumption, outside this run's visible checks.
                     fields = ("level", "label", "summary", "evidence", "since", "last_ok")
                     res.setdefault("unobserved_issues", {})[key] = {k: old[k] for k in fields if k in old}

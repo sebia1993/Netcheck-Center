@@ -1,4 +1,5 @@
 """WLC membership, connection evidence and recovery across consecutive runs."""
+from copy import deepcopy
 from unittest import TestCase
 
 from nc.collector import CmdResult, DeviceCollection
@@ -86,6 +87,115 @@ class WlcObservation(TestCase):
         self.assertFalse(events)
         warnings = [c["summary"] for c in device["checks"] if c["level"] == "warn"]
         self.assertTrue(any("Type-A" in text and "Type-B" in text for text in warnings), warnings)
+
+
+class ObserverScope(TestCase):
+    def setUp(self):
+        self.cfg = validate({"devices": [
+            dict(id=f"w{i}", name=f"WLC-{i}", role="WLC", host=f"192.0.2.1{i}", cluster="IN")
+            for i in (1, 2, 3)]})
+        self.baselines = {}
+        self.previous = None
+        self.ts = 1792642500
+
+    def observe(self, source=1, conn="L2-Connected", state="CONNECTED", leaders=(1,), extra=False):
+        table = ["Type IPv4 Address    Priority Connection-Type STATUS",
+                 "---- --------------- -------- --------------- ------"]
+        for i in (1, 2, 3):
+            kind = "self" if i == source else "peer"
+            ip = f"192.0.2.1{i}"
+            typ = "N/A" if i == source else conn if i == 3 else "L2-Connected"
+            role = "Leader" if i in leaders else "Member"
+            status = state if i == 3 else "CONNECTED"
+            table.append(f"{kind} {ip:<15}      128 {typ:>15} {status} ({role})")
+        if extra:
+            table.append("peer 198.51.100.99       128    L2-Connected CONNECTED (Member)")
+        load = "\n".join(f"192.0.2.1{i} 0 100" for i in (1, 2, 3)) + "\nTotal: Active Clients 0"
+        group = {"membership": CmdResult("membership", "연결", "membership", "\n".join(table), True),
+                 "membership_source": f"WLC-{source}", "membership_source_id": f"w{source}",
+                 "load": CmdResult("load", "분배", "load", load, True), "load_source": "WLC-1"}
+        data = {d["id"]: DeviceCollection(d["id"], True) for d in self.cfg["devices"]}
+        before = deepcopy(self.baselines)
+        run, updates = evaluate_run(self.cfg, data, {"IN": group}, self.baselines, {}, now=self.ts)
+        self.assertEqual(self.baselines, before)
+        self.baselines.update(updates)
+        run["started"] = self.ts
+        events = Engine._check_changes(self.previous, run, self.ts)
+        self.previous = run
+        self.ts += 60
+        return run, events
+
+    def test_each_observer_has_its_own_peers_and_never_compares_self(self):
+        self.baselines = {"__cluster__": {"conn_type": {"192.0.2.11": "N/A", "192.0.2.13": "Legacy"}}}
+        for source, conn in ((1, "L2"), (2, "L3"), (1, "L2"), (2, "L3")):
+            run, events = self.observe(source, conn)
+            self.assertEqual(run["summary"]["overall"], "ok")
+            self.assertFalse(events)
+        self.assertEqual(run["summary"]["clusters"][0]["previous_source"], "WLC-1")
+        peers = self.baselines["__cluster__"]["peer_types"]["IN"]
+        for ip, targets in peers.items():
+            self.assertNotIn(ip, targets)
+            self.assertNotIn("N/A", targets.values())
+
+    def test_legacy_unscoped_warning_does_not_emit_link_recovery(self):
+        first, _ = self.observe()
+        legacy = next(c for c in first["devices"]["w3"]["checks"] if c["key"] == "cluster")
+        legacy.pop("observed_type")
+        legacy.update(level="warn", summary="Connection-Type 변화: L2-Connected → N/A")
+        self.baselines = {"__cluster__": {"conn_type": {"192.0.2.13": "L2-Connected"}}}
+        run, events = self.observe(2)
+        self.assertFalse(events)
+        notes = [c["summary"] for c in run["devices"]["w3"]["checks"] if c["level"] == "info"]
+        self.assertTrue(any("복구 미확인" in note for note in notes))
+        self.assertFalse(self.observe(2)[1])
+
+    def test_type_alarm_waits_for_original_peer_and_link_fault_takes_priority(self):
+        self.observe()
+        first, events = self.observe(conn="L3")
+        alarm = next(c for c in first["devices"]["w3"]["checks"] if c["level"] == "warn")
+        self.assertEqual([e[2] for e in events], ["new"])
+        for source, conn, state, expected in (
+            (2, "L2-Connected", "CONNECTED", "unknown"),
+            (3, "N/A", "CONNECTED", "unknown"),
+            (1, "N/A", "CONNECTED", "unknown"),
+            (1, "L2-Connected", "DISCONNECTED", "crit"),
+        ):
+            run, events = self.observe(source, conn, state)
+            self.assertFalse([e for e in events if e[2] == "recovered"])
+            device = run["devices"]["w3"]
+            self.assertEqual(device["status"], expected)
+            self.assertIn("복구 미확인", next(c for c in device["checks"] if c["key"] == alarm["key"])["summary"])
+        run, events = self.observe(2)
+        self.assertEqual([e[3] for e in events if e[2] == "recovered"], ["WLC-3 · 클러스터 연결 정상 복귀"])
+        run, events = self.observe(conn="L3")
+        self.assertFalse(events)
+        same = next(c for c in run["devices"]["w3"]["checks"] if c["level"] == "warn")
+        self.assertEqual(same["since"], alarm["since"])
+        run, events = self.observe()
+        self.assertEqual([e[2] for e in events], ["recovered"])
+        self.assertEqual(run["summary"]["overall"], "ok")
+        self.assertFalse(self.observe()[1])
+
+    def test_conflicting_leader_is_uncertain_even_when_connected_and_never_hides_disconnect(self):
+        run, events = self.observe(leaders=(1, 3), state="DISCONNECTED")
+        self.assertEqual([d["status"] for d in run["devices"].values()], ["unknown", "ok", "crit"])
+        group = run["summary"]["clusters"][0]
+        self.assertEqual((group["leader"], group["leaders"]), ("", ["WLC-1", "WLC-3"]))
+        self.assertEqual([e[1] for e in events], ["crit"])
+        run, events = self.observe()
+        self.assertEqual([e[2] for e in events], ["recovered"])
+        self.assertEqual(run["summary"]["clusters"][0]["leader"], "WLC-1")
+
+    def test_actual_zero_and_missing_unregistered_peer_are_not_interchangeable(self):
+        from nc.cluster_overview import cluster_overview
+
+        run, events = self.observe(extra=True)
+        self.assertFalse(events)
+        view = cluster_overview(run)
+        self.assertEqual(view["total"], 0)
+        self.assertIn("총인원 수집 1/1 · IN 분배 수집 3/4대", view["label"])
+        self.assertIn("198.51.100.99 미수집 (미등록 멤버)", view["label"])
+        self.assertEqual(len(run["summary"]["cluster"]), 3)
 
 
 class DistributionObservation(TestCase):

@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 import statistics
 import time
+from copy import deepcopy
 from typing import Any
 
 from . import aoss as A
@@ -917,6 +919,29 @@ def _admin_coverage(device: dict, dc: DeviceCollection | None, metrics: dict, ch
     return coverage
 
 
+def _check_peer_type(group: str, info: dict, ip: str, member: dict, link: dict, checks: list,
+                     conn_base: dict, peer_types: dict) -> None:
+    """Only compare a readable type reported by the same WLC for this peer."""
+    conn = member["conn"].strip()
+    if member["self"] or conn.upper() in ("", "N/A", "UNKNOWN", "-", "--"):
+        return
+    if member["state"] != "CONNECTED" and not member.get("state_unreported"):
+        return
+    conn_base.setdefault(ip, conn)
+    observer = info["observer"]
+    if not observer or info["source_ip"] == ip:
+        return
+    peers = peer_types.setdefault(group, {}).setdefault(observer, {})
+    baseline = peers.setdefault(ip, conn)
+    key = "cluster_type:" + json.dumps([group, observer, ip], ensure_ascii=False)
+    if conn == baseline:
+        link["observed_type"] = key
+    else:
+        source = info["membership_source"] or observer
+        checks.append(check(key, f"클러스터 연결 방식 ({source})", "warn",
+                            f"Connection-Type 변화: {baseline} → {conn}", [member["status_raw"]], source=source))
+
+
 def evaluate_run(
     cfg: dict,
     collections: dict[str, DeviceCollection],
@@ -1063,6 +1088,13 @@ def evaluate_run(
 
     # ---------------- 클러스터(IN/OUT 등 여러 개)
     gdata: dict[str, dict] = {}
+    cl_base = baselines.get("__cluster__", {})
+    # Old databases only have an IP → type table. Its observer is unknown,
+    # so retain it for compatibility but never use it for peer comparisons.
+    conn_base = dict(cl_base.get("conn_type", {}))
+    peer_types = deepcopy(cl_base.get("peer_types", {}))
+    last_sources = dict(cl_base.get("membership_sources", {}))
+    registered = {d["host"] for d in cfg["devices"] if d["role"] == "WLC"}
     for gname, cl in cluster_groups(clusters).items():
         mem: dict[str, dict] = {}
         ld: dict[str, Any] = {"rows": {}, "total_active": None}
@@ -1086,13 +1118,30 @@ def evaluate_run(
         member_source = cl.get("membership_source") or cl.get("source")
         load_source = cl.get("load_source") or cl.get("source")
         sources = list(dict.fromkeys(s for s in (member_source, load_source) if s))
+        source_id = cl.get("membership_source_id")
+        if not source_id and member_source == cl.get("source"):
+            source_id = cl.get("source_id")
+        source_ip = next((d["host"] for d in devices if d["id"] == source_id), None)
+        source_ip = source_ip or next((ip for ip, m in mem.items() if m["self"]), None)
+        observer = source_ip or source_id or member_source
+        leaders = [by_ip.get(ip, {}).get("name", ip) for ip, m in mem.items() if m["role"] == "Leader"]
         gdata[gname] = {"membership": mem, "load": ld, "source": ", ".join(sources) or None,
                         "membership_source": member_source, "load_source": load_source,
+                        "leaders": leaders, "source_ip": source_ip, "observer": observer,
                         "membership_result": mr, "load_result": lr}
+        if mem and observer and member_source:
+            last = last_sources.get(gname)
+            if last and last["observer"] != observer:
+                gdata[gname]["previous_source"] = last["name"]
+            last_sources[gname] = {"observer": observer, "name": member_source}
+        if missing and ld["rows"]:
+            gdata[gname]["distribution_gap"] = {
+                "observed": sum(row["active"] is not None for row in ld["rows"].values()),
+                "expected": len(expected.union(ld["rows"])),
+                "missing": sorted(missing), "unregistered": sorted(missing - registered),
+            }
     empty_group = {"membership": {}, "load": {"rows": {}, "total_active": None}, "source": None,
                    "membership_result": None, "load_result": None}
-    cl_base = baselines.get("__cluster__", {})
-    conn_base = dict(cl_base.get("conn_type", {}))
 
     for d in devices:
         if d["role"] != "WLC":
@@ -1137,12 +1186,8 @@ def evaluate_run(
                 res["checks"].append(check("cluster", "클러스터 연결", "warn", "group-membership 목록에 없음", [], source=cl_source))
             else:
                 state = m["state"]
-                prev_ct = conn_base.get(ip)
                 if state and state != "CONNECTED":
                     c = check("cluster", "클러스터 연결", "crit", state, [m["status_raw"]], source=cl_source)
-                elif prev_ct and m["conn"] and m["conn"] != prev_ct:
-                    note = "" if state else (" · 연결 상태 미제공" if m.get("state_unreported") else " · 연결 확인 불가")
-                    c = check("cluster", "클러스터 연결", "warn", f"Connection-Type 변화: {prev_ct} → {m['conn']}{note}", [m["status_raw"]], source=cl_source)
                 elif m.get("state_unreported"):
                     c = check("cluster", "클러스터 연결", "ok", f"멤버 등록 확인 · 연결 상태 미제공 · {m['conn']}", source=cl_source)
                     c["unassessed"] = True
@@ -1154,8 +1199,13 @@ def evaluate_run(
                 res["checks"].append(c)
                 res["metrics"]["cluster_role"] = m["role"]
                 res["metrics"]["conn_type"] = m["conn"]
-                if m["conn"] and ip not in conn_base:
-                    conn_base[ip] = m["conn"]
+                if len(g["leaders"]) > 1 and m["role"] == "Leader":
+                    role_check = check("cluster_role", "클러스터 역할", "unknown",
+                                       f"Leader {len(g['leaders'])}대 보고 · 역할 확인 필요",
+                                       g["leaders"], source=cl_source)
+                    res["checks"].append({**role_check, "partial": True})
+
+                _check_peer_type(d.get("cluster", ""), g, ip, m, c, res["checks"], conn_base, peer_types)
         lrow = load["rows"].get(ip)
         if not load["rows"]:
             lr = g["load_result"]
@@ -1197,8 +1247,9 @@ def evaluate_run(
                 note = " · 전체 사용량 낮음" if low_total else ""
                 res["checks"].append(check("clients", "Client 분배", "ok", f"Active {active} · Standby {standby}{note}", [], source=load_source))
 
-    if conn_base != cl_base.get("conn_type", {}):
-        new_baselines["__cluster__"] = {**cl_base, "conn_type": conn_base}
+    cluster_base = {"conn_type": conn_base, "peer_types": peer_types, "membership_sources": last_sources}
+    if any(v != cl_base.get(k, {}) for k, v in cluster_base.items()):
+        new_baselines["__cluster__"] = {**cl_base, **cluster_base}
 
     # ---------------- 상태 계산
     for res in results.values():
@@ -1234,12 +1285,15 @@ def evaluate_run(
     for gname in dict.fromkeys(d.get("cluster", "") for d in devices if d["role"] == "WLC"):
         g = gdata.get(gname, empty_group)
         mem = [c for c in cluster_members if c["cluster"] == gname]
+        leaders = g.get("leaders", [])
         cluster_summary.append({
             "name": gname, "members": len(mem), "source": g["source"],
             "membership_source": g.get("membership_source"), "load_source": g.get("load_source"),
             "connected": sum(1 for c in mem if c["state"] == "CONNECTED"),
             "mm_up": sum(1 for c in mem if c["mm_status"] == "Up"),
-            "leader": next((c["name"] for c in mem if c["role"] == "Leader"), ""),
+            "leader": leaders[0] if len(leaders) == 1 else "",
+            **({"leaders": leaders} if len(leaders) > 1 else {}),
+            **{k: g[k] for k in ("previous_source", "distribution_gap") if k in g},
             "total_active": g["load"].get("total_active") if g["load"]["rows"] else None,
             **({"active_mismatch": g["load"]["active_mismatch"]} if g["load"].get("active_mismatch") else {}),
             "model": next((c["model"] for c in mem if c["model"]), ""),

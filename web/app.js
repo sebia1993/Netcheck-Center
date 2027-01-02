@@ -1943,7 +1943,13 @@
       const standalone = overview?.standalone.includes(name) ?? ci.standalone;
       const total = overview?.totals[name];
       const mismatch = overview?.mismatches?.[name];
-      const leader = ms.find((m) => m.role === "Leader");
+      const distribution = overview?.distribution?.[name];
+      const conflict = overview?.conflicts?.[name];
+      const sourceChange = overview?.source_changes?.[name];
+      const leader = ci.leader || ms.find((m) => m.role === "Leader")?.name;
+      const source = ci.membership_source && ci.load_source && ci.membership_source !== ci.load_source
+        ? `멤버 조회 ${ci.membership_source} · 분배 조회 ${ci.load_source}`
+        : ci.source ? `수집 ${ci.source}` : "";
       const mmGap = ms.some(m => m.mm_coverage === "unavailable");
       const measured = ms.filter(m => count(m.active)).length;
       // Compare each series on one scale within this cluster. A missing
@@ -1982,20 +1988,23 @@
           <div class="table-scroll" role="region" aria-label="${esc(name)} 컨트롤러 상태 표" tabindex="0"><table class="grid"><thead><tr><th>WLC</th><th>상태 및 원인</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
       }
       return `<div class="group"><div class="group-head"><h2>${name ? `WLC ${esc(name)} 클러스터` : "WLC 클러스터"}</h2>
-          <span class="hint">${ms.length}대${model ? ` · ${esc(model)}` : ""}${ci.source ? ` · 수집 ${esc(ci.source)}` : ""}</span></div>
+          <span class="hint">${ms.length}대${model ? ` · ${esc(model)}` : ""}${source ? ` · ${esc(source)}` : ""}</span></div>
+        ${typeof sourceChange === "string" ? `<p class="cluster-coverage">${esc(sourceChange)}</p>` : ""}
         <div class="cluster-top">
           <div class="stat"><div class="k">Active Client</div><div class="v">${count(total) ? num(total) + "<small> 명</small>" : "확인 불가"}${measured < ms.length ? `<small> · ${measured}/${ms.length}대 수집</small>` : ""}</div></div>
           <div class="stat"><div class="k">클러스터 연결</div><div class="v">${observedCount(ms, "state", "CONNECTED")}</div></div>
           <div class="stat"><div class="k">MM 보고 Up</div><div class="v">${observedCount(ms, "mm_status", "Up")}</div></div>
-          <div class="stat"><div class="k">Leader</div><div class="v" style="font-size:18px">${esc(leader?.name || "확인 불가")}</div></div>
+          <div class="stat"><div class="k">Leader</div><div class="v" style="font-size:18px">${typeof conflict === "string" ? "역할 확인 필요" : esc(leader || "확인 불가")}</div></div>
         </div>
+        ${typeof conflict === "string" ? `<p class="cluster-coverage partial">${esc(conflict)}</p>` : ""}
+        ${typeof distribution === "string" ? `<p class="cluster-coverage partial">${esc(distribution)}</p>` : ""}
         ${typeof mismatch === "string" ? `<p class="cluster-coverage partial">${esc(mismatch)} · Client 분배를 확인할 수 없습니다. 다시 점검하세요.</p>` : ""}
         ${mmGap ? '<p class="cluster-coverage partial">MM 보고 확인 불가 · WLC 상태는 직접 점검과 클러스터 연결 결과를 기준으로 표시합니다. 이전 장애는 복구가 확인될 때까지 유지합니다.</p>' : ""}
         <div class="table-scroll" role="region" aria-label="${esc(name || "WLC")} 클러스터 상태 표" tabindex="0"><table class="grid"><thead><tr><th>WLC</th><th>상태 및 원인</th><th>MM 보고</th><th>클러스터</th><th>Connection-Type</th>
           <th>Client 분배 (명) <span class="client-scale">${maxC == null ? "측정값 없음" : maxC ? `0 – ${num(maxC)}` : "측정값 0명"}</span></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
     };
     const soloN = overview?.standalone.length;
-    el.innerHTML = (overview?.label ? `<p class="cluster-coverage${overview.missing.length ? " partial" : ""}">${esc(overview.coverage_label ?? overview.label)}${soloN ? ` · 단독 운영 ${soloN}개 묶음 제외` : ""}</p>` : "")
+    el.innerHTML = (overview?.label ? `<p class="cluster-coverage${overview.missing.length || Object.keys(overview.distribution || {}).length ? " partial" : ""}">${esc(overview.coverage_label ?? overview.label)}${soloN ? ` · 단독 운영 ${soloN}개 묶음 제외` : ""}</p>` : "")
       + names.map(block).join("")
       + `<div class="legend"><span>MM 수집 · ${esc(s.mm_source || "-")}</span></div>`;
     $$("tr[data-dev]", el).forEach((tr) => tr.addEventListener("click", () => openDrawer(tr.dataset.dev, true)));
