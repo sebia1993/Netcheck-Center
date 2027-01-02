@@ -4301,7 +4301,7 @@ ${lines.join("\n\n")}`,[
         <p>백본의 UP 인터페이스·LACP·OSPF·VRRP 역할·전원·팬과 WLC Connection-Type의 변화를 감지합니다. 계획 작업을 마친 뒤 실제 구성을 확인하고 필요한 장비만 ‘점검 장비’에서 다시 설정하세요.</p>
         <button class="btn small danger" id="resetAll">전체 비교 기준 초기화</button>
       </div></div></details>
-      <div class="actions settings-save"><span class="err" id="saveErr" role="alert"></span><button class="btn primary" id="saveCfg" disabled>변경사항 저장</button></div>
+      <div class="actions settings-save"><span class="err" id="saveErr" role="alert"></span><span id="settingsPending" role="status" hidden></span><button class="btn primary" id="saveCfg" disabled>변경사항 저장</button></div>
     </div>`;
 
     for (const button of $$(".settings-nav button", el)) {
@@ -5174,7 +5174,11 @@ ${lines.join("\n\n")}`,[
   }
 
   function updateSettingsSave() {
-    $("#saveCfg").disabled = savingSettings || !manualEdits().size;
+    const count = [...manualEdits().values()].flat().filter(item => item.value !== item.saved).length;
+    $("#saveCfg").disabled = savingSettings || !count;
+    const note = $("#settingsPending");
+    note.hidden = !count;
+    note.textContent = count ? (savingSettings ? "저장 중…" : "저장하지 않은 변경 " + count + "개") : "";
   }
 
   function restoreSettingsDraft(draft) {
@@ -5928,18 +5932,18 @@ ${lines.join("\n\n")}`,[
   });
 
   function settingsBusy() {
-    return deviceSaving || deletingDevices || changingTarget || pendingSchedule ||
+    return window.NetcheckTopology?.isSaving() || deviceSaving || deletingDevices || changingTarget || pendingSchedule ||
       savingSettings || savingCredential || accountBusy || $("#retryBackup").disabled;
   }
   $("#quitBtn").addEventListener("click", async ({currentTarget:button}) => {
     if (button.disabled || S.closed) return;
     if (settingsBusy()) return toast("저장 중입니다. 완료된 뒤 다시 종료하세요.");
     const draft = captureSettingsDraft();
-    const unsaved = draft.manual.size || draft.credentials.size || draft.remotePassword || (draft.paste && !appliedPasteEdit);
+    const unsaved = window.NetcheckTopology?.hasChanges() || draft.manual.size || draft.credentials.size || draft.remotePassword || (draft.paste && !appliedPasteEdit);
     const message = backgroundRegistered(S.st)
       ? "Windows 예약 등록됨 · " + (backgroundWarning(S.st) || (LOCAL ? "프로그램 종료 후에도 정해진 시간에 자동 점검합니다." : "창을 닫아도 정해진 시간에 자동 점검합니다."))
       : "끄면 이 프로그램의 자동 점검도 멈춥니다.";
-    const prompt = unsaved ? "저장하지 않은 계정·설정 또는 붙여넣은 목록을 버리고 종료할까요? 입력을 유지하려면 취소하세요." : "프로그램을 끌까요?";
+    const prompt = unsaved ? "저장하지 않은 계정·설정·구성도 또는 붙여넣은 목록을 버리고 종료할까요? 입력을 유지하려면 취소하세요." : "프로그램을 끌까요?";
     const backup = S.st.backup_write_failed;
     if (!confirm([prompt, S.devDirty && "장비 목록은 저장한 뒤 종료합니다.",
       backup && "복구용 사본은 최신 상태가 아닙니다.", message].filter(Boolean).join("\n"))) return;
@@ -5988,7 +5992,9 @@ ${lines.join("\n\n")}`,[
   // Keep the browser on this draft if the user cancels a reload. Never
   // start a second save from an unload event or bypass address review.
   if (!REMOTE) window.addEventListener("beforeunload", event => {
-    if (S.closed || (!S.devDirty && !deviceSaving && !$("#bulkText")?.value)) return;
+    if (S.closed) return;
+    if (!S.devDirty && !deviceSaving && !$("#bulkText")?.value && !savingSettings &&
+        !manualEdits().size && !window.NetcheckTopology?.hasChanges() && !window.NetcheckTopology?.isSaving()) return;
     event.preventDefault();
     event.returnValue = true;
   });

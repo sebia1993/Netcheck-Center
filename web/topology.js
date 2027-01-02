@@ -26,7 +26,9 @@
     const areas=new Map(t.areas.map(a=>[a.id,a.name]));
     return t.groups.map(g=>[g.id,(areas.get(g.area)||"미분류")+" / "+g.name]);
   }
-  window.NetcheckTopology={move,groupOptions,editDevice(id){
+  const hasChanges=()=>!!mode && JSON.stringify(draft)!==JSON.stringify(original);
+  const pendingText=()=>hasChanges()?"아직 저장되지 않은 구성도 변경이 있습니다.":"";
+  window.NetcheckTopology={move,groupOptions,hasChanges,isSaving:()=>saving,editDevice(id){
     if(!refresh||saving)return;
     const [el,cfg]=refresh.args;
     if(mode==="layout"){
@@ -72,6 +74,12 @@
     const change=f=>{if(saving)return;remember();f();redraw();};
     const switchArea=id=>{area=id;selection.clear();redraw();el.scrollLeft=0;};
     select(shown.map(a=>[a.id,a.name]),area,switchArea).setAttribute("aria-label","구성도 영역");
+    const nameInputs=new Map();
+    function nameError(name,peers,current){
+      const n=name.trim(),folded=n.toLocaleLowerCase();
+      return !n||n.length>32||peers.some(p=>p!==current&&p.name.trim().toLocaleLowerCase()===folded)
+        ? "빈 이름, 32자 초과 또는 같은 단계의 중복 이름은 사용할 수 없습니다." : "";
+    }
     if(!mode){
       const actions=cp("div");
       actions.id="topologyActions";
@@ -92,6 +100,18 @@
       button("취소",()=>{mode="";selection.clear();message="편집을 취소했습니다. 저장된 구성을 유지합니다.";redraw();});
       button(mode==="layout"?"배치 저장":"구성도 저장",async()=>{
         if(saving)return;
+        if(mode==="groups"){
+          for(const peers of [t.areas,t.groups])for(const item of peers){
+            const error=nameError(item.name,peers.filter(p=>p.area===item.area),item);
+            if(!error)continue;
+            if(!nameInputs.has(item)){area=item.area;message=error;redraw();return;}
+            status.textContent=error;
+            const invalid=[...nameInputs].find(([r,inp])=>inp.dataset.changed&&r.area===item.area&&
+              r.name.toLocaleLowerCase()===item.name.toLocaleLowerCase());
+            const field=invalid?.[1]||nameInputs.get(item);
+            field.setAttribute("aria-invalid","true");field.focus();return;
+          }
+        }
         // The preview is not a commit. Freeze an exact snapshot and every
         // editing control until the server confirms that snapshot.
         const submitted=clone(draft),expected=clone(original);
@@ -114,15 +134,40 @@
     if(mode==="groups"){
       const section=cp("div");el.append(section);
       function allowedName(name, peers, current){
-        const n=name.trim(), folded=n.toLocaleLowerCase();
-        if(!n||n.length>32||peers.some(p=>p!==current&&p.name.toLocaleLowerCase()===folded)){
-          message="빈 이름, 32자 초과 또는 같은 단계의 중복 이름은 사용할 수 없습니다.";redraw();return false;
-        }
+        const error=nameError(name,peers,current);
+        if(error){message=error;redraw();return false;}
         return true;
       }
       const row=(r,arr,isGroup)=>{
         const box=cp("div");box.className="net-top-controls";section.append(box);
-        const inp=cp("input");inp.className="input";inp.value=r.name;inp.maxLength=32;inp.disabled=saving;inp.setAttribute("aria-label",r.name+" 이름");inp.onchange=()=>{if(allowedName(inp.value,arr.filter(p=>p.area===r.area),r))change(()=>r.name=inp.value.trim());};box.append(inp);
+        const inp=cp("input");inp.className="input";inp.value=r.name;inp.maxLength=32;inp.disabled=saving;
+        inp.setAttribute("aria-label",r.name+" 이름");box.append(inp);nameInputs.set(r,inp);
+        // Keep the original Save button alive from pointerdown through blur to click.
+        let editing=false;
+        inp.oninput=()=>{
+          if(saving)return;
+          if(!editing){remember();editing=true;}
+          inp.dataset.changed="1";
+          r.name=inp.value.trim();
+          inp.removeAttribute("aria-invalid");
+          message="";
+          status.textContent=pendingText();
+        };
+        inp.onblur=()=>{
+          if(!editing)return;
+          editing=false;
+          const labels=new Map([...t.areas.map(a=>[a.id,a.name]),...groupOptions(t)]);
+          for(const opt of el.querySelectorAll("select option")){
+            if(labels.has(opt.value))opt.textContent=labels.get(opt.value);
+          }
+          for(const d of rows){
+            const card=cards[d.id];
+            if(!card)continue;
+            const group=member(d)?.name||"미분류";
+            card.querySelector("small").textContent=group;
+            card.title=[d.name,d.host,group].filter(Boolean).join(" · ");
+          }
+        };
         button(r.hidden?"다시 표시":"숨김",()=>{if(!isGroup&&!r.hidden&&t.areas.filter(a=>!a.hidden&&a.id!=="unclassified").length===1&&r.id!=="unclassified"){message="마지막 표시 영역은 숨길 수 없습니다.";redraw();return;}change(()=>r.hidden=!r.hidden);},box);
         const peers=arr.filter(x=>x.area===r.area);
         select(peers.map((_,i)=>[String(i),String(i+1)+"번째"]),String(peers.indexOf(r)),v=>change(()=>{const target=arr.indexOf(peers[+v]);arr.splice(arr.indexOf(r),1);arr.splice(target,0,r);}),box).setAttribute("aria-label",r.name+" 표시 순서");
@@ -228,7 +273,8 @@
         el.append(overview);
       }
     }
-    const status=cp("p",message);status.setAttribute("role","status");el.append(status);
+    const status=cp("p",message||pendingText());status.setAttribute("role","status");
+    (mode?buttons:el).append(status);
     if(mode==="layout"){
       button(grid?"격자 끄기":"격자 맞춤",()=>{grid=!grid;redraw();});
       button(multiple?"다중 선택 끄기":"다중 선택",()=>{multiple=!multiple;selection.clear();redraw();});

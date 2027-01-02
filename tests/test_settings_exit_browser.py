@@ -117,6 +117,74 @@ class SettingsExitBrowser(LocalFixture):
         self.assertEqual(self.posts.count("/api/config"), 2)
         self.assertEqual(self.errors, [])
 
+    def test_group_rename_saves_on_first_click_and_guards_edits(self):
+        page = self.page
+        self.accept = False
+        page.locator('[data-tab="devices"]').click()
+        topo = page.locator("#topo")
+        def edit():
+            topo.get_by_role("button", name="구성도 관리").click()
+            topo.get_by_role("button", name="그룹·소속 편집").click()
+        edit()
+        field = topo.get_by_label("백본 이름", exact=True)
+        field.click()
+        field.fill("연구팀")
+        # No Tab or blur between editing the text and clicking Save.
+        topo.get_by_role("button", name="구성도 저장").click()
+        self.expect(topo.get_by_role("status")).to_contain_text("저장했습니다")
+        self.assertEqual(self.posts.count("/api/config"), 1)
+        page.reload()
+        edit()
+        field = topo.get_by_label("연구팀 이름", exact=True)
+        field.click()
+        field.fill("MM")
+        topo.get_by_role("button", name="구성도 저장").click()
+        self.expect(topo.get_by_role("status")).to_contain_text("중복")
+        self.assertEqual(self.posts.count("/api/config"), 1)
+        field = topo.locator('input[aria-invalid="true"]').first
+        field.fill("다른 그룹")
+        self.expect(topo.get_by_role("status")).to_contain_text("저장되지")
+        with page.expect_event("dialog", timeout=4000) as prompt:
+            page.evaluate("() => { setTimeout(() => location.reload(), 0); }")
+        self.assertEqual(prompt.value.type, "beforeunload")
+        self.assertIn("다른 그룹", topo.locator("input").evaluate_all("nodes=>nodes.map(n=>n.value)"))
+        topo.get_by_role("button", name="취소", exact=True).click()
+        page.reload()
+        edit()
+        self.expect(topo.get_by_label("연구팀 이름", exact=True)).to_have_value("연구팀")
+        self.assertEqual(len(self.dialogs), 1)
+        self.assertEqual(self.errors, [])
+
+    def test_manual_edits_guard_reload_until_saved_or_reverted(self):
+        page = self.page
+        self.accept = False
+        title, notify = page.locator("#sSite"), page.locator("#rNotify")
+        saved = title.input_value()
+        title.fill("연구센터")
+        notify.click()
+        self.expect(page.locator("#settingsPending")).to_contain_text("2개")
+        page.get_by_role("tab", name="장비 현황").click()
+        with page.expect_event("dialog", timeout=4000) as prompt:
+            page.evaluate("() => { setTimeout(() => location.reload(), 0); }")
+        self.assertEqual(prompt.value.type, "beforeunload")
+        page.locator('[data-tab="settings"]').click()
+        self.expect(title).to_have_value("연구센터")
+        self.expect(page.locator("#settingsPending")).to_contain_text("2개")
+        title.fill(saved)
+        self.expect(page.locator("#settingsPending")).to_contain_text("1개")
+        notify.click()
+        self.expect(page.locator("#settingsPending")).to_be_hidden()
+        page.reload()
+        page.locator('[data-tab="settings"]').click()
+        title.fill("새 센터")
+        page.locator("#saveCfg").click()
+        self.expect(page.locator("#siteName")).to_have_text("새 센터")
+        self.expect(page.locator("#settingsPending")).to_be_hidden()
+        page.reload()
+        self.expect(page.locator("#siteName")).to_have_text("새 센터")
+        self.assertEqual(len(self.dialogs), 1)
+        self.assertEqual(self.errors, [])
+
     def test_quit_flushes_pending_name_and_stops_refresh(self):
         self.name.fill("수정한 백본")
         self.expect(self.page.locator("#devAutoNote")).to_contain_text("자동 저장 대기")
