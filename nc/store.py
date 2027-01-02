@@ -696,6 +696,9 @@ class Store:
             self._db.executemany("INSERT INTO events(ts, run_id, device_id, level, kind, text, occ_ts, last_ok) "
                                  "VALUES (?,?,?,?,?,?,?,?)", rows)
 
+    def latest_event_id(self) -> int:
+        return self._q("SELECT COALESCE(MAX(id),0) AS latest FROM events")[0]["latest"]
+
     def list_events(self, limit: int = 100) -> list[dict]:
         # An administrative event can outlive its run, or have no device result at all.
         rows = self._q(

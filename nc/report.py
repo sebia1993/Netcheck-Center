@@ -50,8 +50,20 @@ def inspection_label(run: dict) -> str:
     return "자동 점검" if run.get("trigger") == "auto" else "수동 점검"
 
 
-def render(run: dict, site: str) -> str:
+def report_site(run: dict) -> str:
+    # Older runs predate the inspection-time site snapshot.
+    site = run["summary"].get("site_name")
+    return site.strip() if isinstance(site, str) and site.strip() else "당시 사업장명 미기록"
+
+
+def html_filename(run: dict) -> str:
+    stamp = time.strftime("netcheck_report_%Y%m%d_%H%M%S", time.localtime(run["started"]))
+    return f"{stamp}_r{int(run['id'])}.html"
+
+
+def render(run: dict, site: str = "") -> str:
     run = observation_view(run)
+    site = report_site(run)
     s = run["summary"]
     t = time.strftime("%Y-%m-%d %H:%M", time.localtime(run["started"]))
     counts = s.get("counts", {})

@@ -24,7 +24,7 @@ from .cluster_overview import cluster_overview
 from .config import CREDENTIAL_PROFILES, ConfigError
 from .credentials import Credential
 from .engine import Engine
-from .report import render
+from .report import html_filename, render
 
 log = logging.getLogger("netcheck")
 MAX_BODY = 256 * 1024
@@ -228,6 +228,8 @@ class App:
             "device_images": device_images(self.images_dir),
             "vrrp_unacked": self.engine.store.vrrp_unacked(),
             "ifnet_pending": self._ifnet_pending(cfg),
+            "latest_event_id": (self.engine.store.latest_event_id()
+                                if callable(getattr(self.engine.store, "latest_event_id", None)) else None),
             "latest_history": (self.engine.store.latest_history()
                                if callable(getattr(self.engine.store, "latest_history", None)) else None),
             "latest_run_id": fleet_id,
@@ -1104,10 +1106,9 @@ def make_handler(app: App):
                 run = app.engine.store.get_run(int(q["id"]) if q.get("id") else None)
                 if not run:
                     return self._send(404, {"error": "점검 기록이 없습니다."})
-                site = app.engine.cfg.get().get("site_name", "")
-                name = time.strftime("netcheck_report_%Y%m%d_%H%M.html", time.localtime(run["started"]))
+                name = html_filename(run)
                 disp = {"Content-Disposition": f'attachment; filename="{name}"'} if q.get("download") else {}
-                return self._send(200, render(run, site), "text/html; charset=utf-8", disp)
+                return self._send(200, render(run), "text/html; charset=utf-8", disp)
             if url.path.startswith("/api/"):
                 if not self._token_ok():
                     return self._send(403, {"error": "화면을 새로고침하세요(세션 만료)."})

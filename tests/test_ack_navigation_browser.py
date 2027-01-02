@@ -21,6 +21,50 @@ class AckNavigationBrowser(LocalFixture):
         self.assertTrue(self.old and self.latest)
         self.store = self.engine.store
 
+    def test_automatic_check_holds_ack_until_fresh_vrrp_targets_arrive(self):
+        from playwright.sync_api import expect
+
+        self.store.add_vrrp([dict(device_id="bb1", device_name="백본 1호기",
+                                  detected=self.start + 25, prev_check=self.start + 7,
+                                  grp="Vlan20/20", old="Master", new="Backup",
+                                  source="check", run_id=self.latest)])
+        page = self.open_history()
+        page.locator("#historyVrrpBtn").click()
+        target = page.locator('#tab-vrrp [data-ack="bb1"]')
+        all_targets = page.locator('#tab-vrrp [data-ack=""]')
+        expect(target).to_be_enabled()
+        gate = threading.Event()
+        output = self.engine.driver.output
+
+        def held(*args, **kwargs):
+            gate.wait(20)
+            return output(*args, **kwargs)
+
+        self.engine.driver.output = held
+        try:
+            self.assertTrue(self.engine.start_check("auto"))
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            expect(page.locator("#runLabel")).to_have_text("점검 중")
+            expect(page.locator("[data-vrrp-hold]")).to_contain_text("점검 중")
+            expect(target).to_be_disabled()
+            expect(all_targets).to_be_disabled()
+            expect(page.locator('#tab-vrrp [data-vf="open"]')).to_be_enabled()
+            page.route("**/api/vrrp?*", lambda route: route.fulfill(status=503, json={"error": "조회 실패"}))
+        finally:
+            gate.set()
+            until = time.monotonic() + 10
+            while self.engine.status()["running"] and time.monotonic() < until:
+                page.wait_for_timeout(50)
+        self.assertFalse(self.engine.status()["running"])
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        expect(page.locator("#tab-vrrp")).to_contain_text("VRRP 이력을 갱신하지 못했습니다")
+        expect(target).to_have_count(0)
+        page.unroute("**/api/vrrp?*")
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        expect(target).to_be_enabled()
+        expect(all_targets).to_be_enabled()
+        self.assertEqual(self.acks, [])
+
     def open_history(self):
         from playwright.sync_api import sync_playwright
         pw = self.enterContext(sync_playwright())

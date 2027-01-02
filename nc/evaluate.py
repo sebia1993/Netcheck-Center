@@ -1308,6 +1308,7 @@ def evaluate_run(
         counts["ok" if res["status"] == "info" else res["status"]] += 1
     overall = worst(r["status"] for r in results.values()) if results else "unknown"
     summary = {
+        "site_name": cfg.get("site_name"),
         "thresholds": dict(th),
         "overall": overall,
         "counts": counts,

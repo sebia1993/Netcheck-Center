@@ -25,6 +25,43 @@ class SearchRefreshBrowser(LocalFixture):
         page.goto(f"{self.origin}/#ticket={self.session.issue()}&window=abcdef0123456789")
         return page
 
+    def test_downloads_distinguish_same_minute_runs_and_keep_site_after_rename(self):
+        from openpyxl import load_workbook
+        from playwright.sync_api import expect
+
+        self.engine.cfg.save(dict(self.engine.cfg.get(), site_name="서초센터"))
+        start = (int(time.time() // 60) - 4) * 60
+        first = self.engine.run_blocking("manual", now=start + 3)
+        latest = self.engine.run_blocking("manual", now=start + 37)
+        page = self.open_page()
+        page.locator('.tabs [data-tab="history"]').click()
+
+        def download(run_id, timestamp):
+            expect(page.locator(".report-run")).to_contain_text(f"회차 #{run_id}")
+            with page.expect_download() as pending:
+                page.locator('[data-local-report="save"]').click()
+            file = pending.value
+            stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(timestamp))
+            self.assertEqual(file.suggested_filename, f"netcheck_report_{stamp}_r{run_id}.html")
+            self.assertIn("<h1>서초센터", file.path().read_text(encoding="utf-8"))
+
+        download(latest, start + 37)
+        page.locator(f'.cell[data-run="{first}"][data-history-id="bb1"]').click()
+        download(first, start + 3)
+        page.locator('.tabs [data-tab="settings"]').click()
+        page.locator("#sSite").fill("부산센터")
+        page.locator("#saveCfg").click()
+        expect(page.locator("#siteName")).to_have_text("부산센터")
+        page.locator('.tabs [data-tab="history"]').click()
+        download(first, start + 3)
+        code, result = self.app.handle_post("/api/excel_save", {"id": first})
+        self.assertEqual(code, 200, result)
+        workbook = load_workbook(result["path"], read_only=True)
+        self.addCleanup(workbook.close)
+        for cell in ("A1", "A2"):
+            self.assertTrue(workbook["요약"][cell].value.startswith("서초센터"))
+        self.assertEqual(self.errors, [])
+
     def test_latest_fleet_refresh_reapplies_search_until_explicit_clear(self):
         from playwright.sync_api import expect
 

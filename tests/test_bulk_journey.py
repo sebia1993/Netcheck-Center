@@ -352,6 +352,37 @@ class BulkJourney(unittest.TestCase):
         self.assertEqual([row for row in self.store.list_events() if row["kind"] == "admin"], events)
         return response.value.json(), events
 
+    def test_other_window_refreshes_admin_events_without_resetting_search_or_target(self):
+        from playwright.sync_api import expect
+
+        other = self._open()
+        other.set_viewport_size({"width": 1400, "height": 900})
+        other.locator('.tabs [data-tab="history"]').click()
+        events = other.locator("#historyRuns .events")
+        expect(events).to_contain_text("기록된 변화가 없습니다")
+        other.locator(f'.cell[data-run="{self.old}"]').first.click()
+        expect(other.locator(".report-run")).to_contain_text(f"회차 #{self.old}")
+        other.locator("[data-find-history]").click()
+        field = other.locator('[data-search-history] input[name="run"]')
+        field.fill("123")
+        other.route("**/api/events?*", lambda r: r.fulfill(status=503, json={"error": "조회 실패"}))
+        result, rows = self._execute(self._preview())
+        self.assertEqual(result["commands"], 3)
+        other.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        expect(events).to_contain_text("상태 변화 기록을 불러오지 못했습니다")
+        expect(events).not_to_contain_text("기록된 변화가 없습니다")
+        other.unroute("**/api/events?*")
+        other.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        for row in rows:
+            expect(events).to_contain_text(row["text"])
+        expect(events).to_contain_text("장비별 작업 기록 2건")
+        expect(field).to_have_value("123")
+        expect(field).to_be_focused()
+        expect(other.locator(".report-run")).to_contain_text(f"회차 #{self.old}")
+        other.locator("#backLatest").click()
+        other.locator('.tabs [data-tab="admin"]').click()
+        expect(other.locator("#adminOutcome")).to_contain_text("처리 완료 3건 (장비 2대)")
+
     def test_close_reopen_and_double_click_resets_healthy_targets_once_and_refreshes_history(self):
         from playwright.sync_api import expect
 

@@ -105,6 +105,29 @@ class ReportSnapshot(TestCase):
         self.assertTrue(path.is_relative_to(self.root))
         self._assert_export(path.read_bytes())
 
+    def test_remote_html_distinguishes_inline_and_download_for_legacy_run(self):
+        ra = RemoteAccess(self.app, self.root / "remote.json")
+        ra.set_password("synthetic-only")
+        token, _ = ra.login("127.0.0.1", "synthetic-only")
+        server = _Server(("127.0.0.1", 0), make_remote_handler(ra))
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        path = "/report?" + urlencode({"id": self.rid, "t": token})
+        run = self.store.get_run(self.rid)
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(run["started"]))
+        name = f'attachment; filename="netcheck_report_{stamp}_r{self.rid}.html"'
+        for suffix, expected in (("", None), ("&download=1", name)):
+            conn = HTTPConnection("127.0.0.1", server.server_port, timeout=15)
+            try:
+                conn.request("GET", path + suffix)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Disposition"), expected)
+                self.assertIn("<h1>당시 사업장명 미기록", response.read().decode())
+            finally:
+                conn.close()
+
     def test_remote_authenticated_download_after_concurrent_retention(self):
         ra=RemoteAccess(self.app,self.root/"remote.json");ra.set_password("synthetic-only")
         token,_=ra.login("127.0.0.1","synthetic-only")

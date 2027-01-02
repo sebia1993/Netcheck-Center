@@ -457,6 +457,10 @@
     const changed = newest && newest !== S.latestId;
     const historyId = S.st.latest_history?.id;
     const historyChanged = historyId && historyId !== S.historyId;
+    const eventsChanged = S.st.latest_event_id != null && S.st.latest_event_id !== S.eventId;
+    const busy = S.st.engine.running || S.st.engine.admin_busy;
+    if (busy) S.vrrpNeedsRefresh = true;
+    if (S.tab === "history" && S.historyVrrp) updateVrrpActions();
     if (historyChanged && S.archive) {
       // Invalidate results (and any in-flight response), not the user's draft.
       const {day, run, draft} = S.archive;
@@ -467,16 +471,19 @@
       S.latestId = newest;
       if (!first) S.pendingNotify = newest;
     }
-    const historyWasUnavailable = !!(S.auxFailed?.trends || S.auxFailed?.events);
+    const priorFailures = {...S.auxFailed};
     const auxUpdated = await Promise.all([
       changed || historyChanged || S.auxFailed?.trends ? loadTrends() : null,
-      changed || historyChanged || S.auxFailed?.events ? loadEvents() : null,
-      changed || reconnected || S.auxFailed?.vrrp || S.st.vrrp_unacked !== S.vrrp?.unacked ? loadVrrp() : null,
+      changed || historyChanged || eventsChanged || S.auxFailed?.events ? loadEvents() : null,
+      changed || reconnected || S.auxFailed?.vrrp || (S.vrrpNeedsRefresh && !busy) ||
+        S.st.vrrp_unacked !== S.vrrp?.unacked ? loadVrrp() : null,
     ]);
     if (request !== S.stateRequest) return;
     S.historyId = historyId;
+    if (auxUpdated[1]) S.eventId = S.st.latest_event_id;
+    if (!busy && auxUpdated[2]) S.vrrpNeedsRefresh = false;
     if (JSON.stringify(oldRechecks) !== JSON.stringify(S.st.account_rechecks)) auxUpdated.push(true);
-    if (!historyWasUnavailable && (S.auxFailed?.trends || S.auxFailed?.events)) auxUpdated.push(true);
+    if (["trends", "events", "vrrp"].some(key => !priorFailures[key] && S.auxFailed?.[key])) auxUpdated.push(true);
     if (S.historyExpiry && S.historyExpiry < S.st.engine.now && S.tab === "history" && !S.historyVrrp)
       renderHistory();
     // 최신 ID를 봤더라도 결과 요청이 실패했다면 다음 폴링에서 같은 회차를 다시 읽음.
@@ -936,6 +943,7 @@
   function renderBar() {
     if (S.closed) return;
     const st = S.st; if (!st) return;
+    updateVrrpActions();
     renderBackupStatus();
     renderCheckProgress(st.engine);
     if (S.tab === "devices") renderReadiness();
@@ -2283,6 +2291,7 @@
     const ev = S.auxFailed?.events ? '<p role="alert">상태 변화 기록을 불러오지 못했습니다.</p><button class="btn small" data-retry-history>기록 다시 불러오기</button>'
       : S.events.length ? S.events.map((e) => `<div class="ev-item ${e.level}"><time title="발견한 점검">${hm(e.ts)}<br>${md(e.ts)}</time><div class="t">${eventText(e)}${whenHtml(e.occ_ts, e.last_ok, e.ts, e.kind, /가동시간.*(재시작|재부팅)/.test(e.text))}</div></div>`).join("")
       : `<div class="ev-item"><time></time><div class="t">기록된 변화가 없습니다.</div></div>`;
+    const adminEvents = !S.auxFailed?.events && S.events.filter(e => e.kind === "admin").length;
     const active = document.activeElement?.closest("#historyRuns .cell[data-run]");
     const editing = document.activeElement?.closest("[data-search-history] input");
     const prior = active && {...active.dataset, top:active.closest(".history-scroll").scrollTop};
@@ -2295,7 +2304,8 @@
         : LOCAL ? '<button class="btn small" data-local-report="open">이 회차 보고서 열기</button><button class="btn small" data-local-report="save">보고서 HTML 저장</button>'
         : `<a class="btn small" href="/report?id=${S.run.id}&t=${encodeURIComponent(window.NC_TOKEN)}" target="_blank" rel="noopener">이 회차 보고서 열기</a>
       <a class="btn small" href="/report?id=${S.run.id}&download=1&t=${encodeURIComponent(window.NC_TOKEN)}">보고서 HTML 저장</a>`) : ""}</div>${grid}</div>
-      <div class="events"><h3>상태 변화 기록 <span class="hint">전체 회차 · 최근 80건까지</span></h3>${ev}</div></div>`;
+      <div class="events"><h3>상태 변화 기록 <span class="hint">전체 회차 · 최근 80건까지</span></h3>
+        ${adminEvents ? `<p class="hint">표시 중인 장비별 작업 기록 ${adminEvents}건</p>` : ""}${ev}</div></div>`;
     bindHistoryGrid(el, runs.length, prior);
     const search = $("[data-search-history]", el);
     if (editing && search) {
@@ -2442,8 +2452,8 @@
     if (!receipts.length) return "";
     const results = [`점검 당시 카운터 경고 ${items.length}건`];
     for (const [key, label] of [["done","처리 완료"], ["uncertain","응답 미확정"], ["history_failed","이력 저장 실패"]]) {
-      const count = receipts.filter(r => r.status === key).length;
-      if (count) results.push(`${label} ${count}건`);
+      const group = receipts.filter(r => r.status === key);
+      if (group.length) results.push(`${label} ${group.length}건 (장비 ${new Set(group.map(r => r.device)).size}대)`);
     }
     const unresolved = receipts.filter(r => r.status !== "done");
     const detail = unresolved.map(r => `${S.run.devices[r.device]?.name || r.device} · ${ADMIN_KIND[r.key] || r.key}`);
@@ -2877,6 +2887,7 @@ ${lines.join("\n\n")}`,[
     if (S.vrrpOpening) { filter = "open"; offset = 0; }
     // Keep the user's requested list separate from the last successful response.
     S.vrrpTarget = {filter, offset};
+    updateVrrpActions();
     const path = `/api/vrrp?limit=${VRRP_PAGE}&offset=${offset}${filter === "open" ? "&open=1" : ""}`;
     const loaded = await loadAux("vrrp", path, { items: [], unacked: 0 });
     if (loaded) {
@@ -2886,6 +2897,23 @@ ${lines.join("\n\n")}`,[
       if (offset && !S.vrrp.items.length) return loadVrrp(filter, 0);
     }
     return loaded;
+  }
+
+  function vrrpHold() {
+    if (S.st?.engine.running || S.manualCheck || S.startCheckRequest || S.loadingCheck)
+      return "점검 중 · 완료 후 확인 및 기준 재설정 가능";
+    if (S.st?.engine.admin_busy || S.ackBusy) return "관리자 작업 중 · 완료 후 확인 및 기준 재설정 가능";
+    return S.vrrpTarget || S.vrrpNeedsRefresh ? "최신 VRRP 이력을 확인하는 중입니다." : "";
+  }
+
+  function updateVrrpActions() {
+    if (S.tab !== "history" || !S.historyVrrp) return;
+    const note = $("#tab-vrrp [data-vrrp-hold]");
+    if (!note) return;
+    const hold = vrrpHold();
+    if (note.textContent !== hold) note.textContent = hold;
+    note.hidden = !hold;
+    $$("#tab-vrrp [data-ack]").forEach(b => b.disabled = !!hold);
   }
 
   function renderVrrp() {
@@ -2933,6 +2961,7 @@ ${lines.join("\n\n")}`,[
       ${S.vrrpChanged ? '<p class="err" role="alert">미확인 기록이 바뀌어 확인과 기준 재설정을 보류했습니다. 새 기록을 읽고 다시 선택하세요.</p>' : ""}
       ${pending || flagged.length ? `<div class="vrrp-ack">
         <div><b>미확인 ${pending}건</b>${flagged.length ? ` · 지금 ‘역할 변화’로 표시 중: ${flagged.map((d) => esc(d.name)).join(", ")}` : ""}
+          <div role="status" data-vrrp-hold hidden></div>
           <div class="hint">${writable ? `장비명을 누르면 해당 장비의 모든 페이지에서 미확인 기록을 처리하고 앱의 VRRP 비교 기준을 다시 설정합니다.<br>
             <b>전체 확인</b>은 미확인 기록이 없는 장비도 포함합니다. 어느 쪽이든 활성 장비 전체 ${recheckTotal}대의 재점검을 요청하며 장비 카운터는 유지됩니다.` : "최신 점검과 연결 상태를 확인한 후 처리할 수 있습니다."}</div></div>
         ${writable ? `<div class="actions" style="margin:0;flex-wrap:wrap">${[...new Map([...openDevs, ...flagged.map((d) => [d.id, d.name])]).entries()].map(([id, name]) => `<button class="btn small" data-ack="${esc(id)}">${esc(name)} 확인 및 기준 재설정</button>`).join("")}
@@ -2946,15 +2975,16 @@ ${lines.join("\n\n")}`,[
       ${items.length ? `<div style="overflow-x:auto"><table class="dev-table vrrp-table"><thead><tr><th>상태</th><th>변경 시각</th><th>백본</th><th>그룹 (인터페이스/VRID)</th><th>변경</th><th>발견</th><th>장비 로그</th></tr></thead><tbody>${rows}</tbody></table></div>`
         : `<div class="empty"><b>${count || unavailable ? "이 페이지에 표시할 기록이 없습니다." : "해당하는 VRRP 이력이 없습니다."}</b></div>`}
     </div>`;
+    updateVrrpActions();
     $$("[data-vf],[data-page]", el).forEach((b) => b.addEventListener("click", async () => {
       await loadVrrp(b.dataset.vf || S.vrrpFilter, Number(b.dataset.page || 0));
       if (S.tab === "history" && S.historyVrrp) renderVrrp();
     }));
     $$("[data-ack]", el).forEach((b) => b.addEventListener("click", async () => {
-      if (S.ackBusy || S.auxFailed?.vrrp || !canAcknowledge()) return;
+      if (vrrpHold() || S.auxFailed?.vrrp || !canAcknowledge()) return;
       if (pending > open.length && !confirm(`${b.dataset.ack ? "선택한 장비" : "전체 장비"}의 다른 페이지에 있는 미확인 기록도 처리하고 앱의 VRRP 비교 기준을 다시 설정합니다. 활성 장비 전체 ${recheckTotal}대의 재점검을 요청할까요?`)) return;
       S.ackBusy = true;
-      b.disabled = true;
+      updateVrrpActions();
       try {
         const device = b.dataset.ack || null;
         const revision = device ? revisions.devices[device] ?? "0:0:0" : revisions.all;

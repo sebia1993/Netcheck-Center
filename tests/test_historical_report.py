@@ -54,6 +54,7 @@ class HistoricalReport(unittest.TestCase):
         self.store = Store(Path(folder.name) / "history.db")
         self.addCleanup(self.store._db.close)
         cfg = deepcopy(DEFAULTS)
+        cfg["site_name"] = "서초센터"
         cfg["devices"] = [dict(id="bb", role="BB", name="BB", host="192.0.2.1", enabled=True)]
         cfg["thresholds"].update(cpu_warn=50, cpu_crit=70)
         sample = Path(__file__).with_name("fixtures") / "comware_cpu_summary.txt"
@@ -70,6 +71,20 @@ class HistoricalReport(unittest.TestCase):
     def report(self):
         data = build_workbook(self.run, "테스트", self.new_thresholds, lambda *_: None)
         return load_workbook(io.BytesIO(data))
+
+    def test_report_titles_use_only_the_inspection_snapshot(self):
+        self.assertEqual(self.run["summary"]["site_name"], "서초센터")
+        for expected in ("서초센터", "당시 사업장명 미기록"):
+            with self.subTest(title=expected):
+                html = render(self.run, "부산센터")
+                self.assertIn("<title>" + expected, html)
+                self.assertIn("<h1>" + expected, html)
+                self.assertNotIn("부산센터", html)
+                wb = self.report()
+                self.addCleanup(wb.close)
+                for cell in ("A1", "A2"):
+                    self.assertTrue(wb["요약"][cell].value.startswith(expected))
+            self.run["summary"].pop("site_name", None)
 
     def test_reexport_uses_thresholds_from_the_stored_run(self):
         wb = self.report()

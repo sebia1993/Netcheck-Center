@@ -249,6 +249,7 @@ class Engine:
         with self._lock:
             return {
                 "running": self.running,
+                "admin_busy": self._admin_busy,
                 "run_started": self.run_started,
                 "run_trigger": self.run_trigger,
                 "progress": dict(self.progress),
