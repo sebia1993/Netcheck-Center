@@ -136,16 +136,22 @@ MEMORY_OVERRIDE = "display memory"
 
 
 
-def save_synthetic_alias_roster(cfg, configuration, saved_id):
+def save_synthetic_alias_roster(path, configuration, saved_id):
     # Real registration UI forbids loopback and duplicate management IPs.
-    # Do not loosen it: preseed only this fixture through the internal reviewed-
-    # display persistence seam using exact known synthetic Comware metadata.
+    # The three synthetic listeners share loopback. Seed as an existing roster,
+    # then persist only the reviewed display metadata via the normal save path.
     from nc.switch_identity import parse_switch_identity
     observed = parse_switch_identity(comware_version=fixture_comware("display version"),
                                     comware_name="sysname BB-3")
     assert (observed.hostname, observed.model_name) == (DISPLAY_ALIAS["detected_hostname"],
                                                        DISPLAY_ALIAS["detected_model_label"])
-    cfg.save(configuration, _reviewed_display=(saved_id,observed))
+    seed = dict(configuration, devices=[
+        {k: v for k, v in row.items() if k not in ("detected_hostname", "detected_model_label")}
+        for row in configuration["devices"]])
+    path.write_text(json.dumps(seed), encoding="utf-8")
+    saved = ConfigStore(path).save(seed, _refreshed_display=(saved_id, observed))
+    target = next(d for d in saved["devices"] if d["id"] == saved_id)
+    assert all(target[k] == v for k, v in DISPLAY_ALIAS.items())
 
 def provision_reviewed_fixture_overrides(cfg, target, store, creds):
     """Fixture-only admission: known synthetic transcript, production receipts."""
@@ -308,15 +314,15 @@ def main():
             for name in ("LocalAppData","AppData","backup","Profile"):
                 (state/name).mkdir(parents=True)
             ids=("fixture-shared","fixture-vault","fixture-needs-reentry")
-            cfg=ConfigStore(work/"config"/"config.json")
-            save_synthetic_alias_roster(cfg,{"devices":[{"id":identifier,"name":identifier,"role":"BB","host":"127.0.0.1",
+            config_path=work/"config"/"config.json"
+            save_synthetic_alias_roster(config_path,{"devices":[{"id":identifier,"name":identifier,"role":"BB","host":"127.0.0.1",
                                  "port":mock.port, "platform":"comware",
                                  **(DISPLAY_ALIAS if identifier == ids[1] else {})}
                                  for identifier,mock in zip(ids,mocks)],
                       "schedule":{"enabled":True,"background":True,"interval_minutes":60},
                       "report":{"excel_auto":True,"notify":False,"open_after":False},
                       "remote":{"enabled":False},"ssh":{"retries":0}},ids[1])
-            cfg=ConfigStore(cfg.path)
+            cfg=ConfigStore(config_path)
             _, target, excluded=cfg.get()["devices"]
             selected_revision=cfg.account_target_revision(target,require_enabled=True)
             excluded_revision=cfg.account_target_revision(excluded,require_enabled=True)

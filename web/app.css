@@ -393,6 +393,8 @@ mark { background: #ffd65a; color: #1a1a1a; border-radius: 2px; }
 .dev-table tr.row-err td { background: var(--crit-bg); }
 .bulk { margin-top: 12px; padding: 12px; border: 1px dashed var(--line); border-radius: 10px; }
 .bulk label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 6px; }
+#pasteRoles label { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin: 8px 0; color: var(--ink); overflow-wrap: anywhere; }
+#pasteRoles select { width: auto; min-width: 110px; }
 
 /* ---------------------------------------------------------------- 상세 서랍 */
 .drawer { position: fixed; inset: 0; z-index: 50; pointer-events: none; overflow: hidden;
@@ -599,7 +601,9 @@ details.logs summary { cursor: pointer; color: var(--muted); }
 .node[data-level="empty"] .art { opacity: .35; }
 
 /* 버튼 여러 개 확인 창(관리자 확인 지우기: 다시 점검 / 지우기만 / 취소) */
-.choose-wrap { position: fixed; inset: 0; background: rgba(15, 23, 42, .45); display: grid; place-items: center; z-index: 1000; padding: 16px; }
+.choose-wrap[open] { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  border: 0; margin: 0; background: transparent; display: grid; place-items: center; padding: 16px; }
+.choose-wrap::backdrop { background: rgba(15, 23, 42, .45); }
 .choose { background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow);
   width: min(560px, 100%); padding: 22px 22px 18px; }
 .choose-msg { white-space: pre-wrap; font-size: 14px; line-height: 1.6; max-height: 50vh; overflow: auto; }
@@ -935,7 +939,8 @@ details.logs summary { cursor: pointer; color: var(--muted); }
 }
 
 /* Area cards use the application's configured diagram, never geolocation. */
-.map-scope { color:var(--ink-2); font-size:12px; margin-left:auto; }
+.map-scope { color:var(--ink-2); font-size:12px; margin-left:auto; overflow-wrap:anywhere; }
+.status-selection strong { overflow-wrap:anywhere; }
 .area-overview { margin-top:16px; font-size:12px; }
 .area-overview > strong { color:var(--ink-2); font-weight:650; }
 .area-choices { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,188px),1fr)); gap:9px; margin-top:7px; }

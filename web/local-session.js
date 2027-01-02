@@ -89,7 +89,7 @@
         const a = document.createElement("a");
         a.href = url;
         const disp = response.headers.get("Content-Disposition") || "";
-        a.download = disp.match(/filename="(netcheck_report_[0-9_]+\.html)"/)?.[1] || "Netcheck_" + run + ".html";
+        a.download = disp.match(/filename="(netcheck_report_\d{8}_\d{6}_r\d+\.html)"/)?.[1] || "Netcheck_" + run + ".html";
         a.click();
       }
     } catch (error) {

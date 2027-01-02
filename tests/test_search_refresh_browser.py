@@ -25,6 +25,107 @@ class SearchRefreshBrowser(LocalFixture):
         page.goto(f"{self.origin}/#ticket={self.session.issue()}&window=abcdef0123456789")
         return page
 
+    def test_downloads_distinguish_same_minute_runs_and_keep_site_after_rename(self):
+        from openpyxl import load_workbook
+        from playwright.sync_api import expect
+
+        self.engine.cfg.save(dict(self.engine.cfg.get(), site_name="서초센터"))
+        start = (int(time.time() // 60) - 4) * 60
+        first = self.engine.run_blocking("manual", now=start + 3)
+        latest = self.engine.run_blocking("manual", now=start + 37)
+        page = self.open_page()
+        page.locator('.tabs [data-tab="history"]').click()
+
+        def download(run_id, timestamp):
+            expect(page.locator(".report-run")).to_contain_text(f"회차 #{run_id}")
+            with page.expect_download() as pending:
+                page.locator('[data-local-report="save"]').click()
+            file = pending.value
+            stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(timestamp))
+            self.assertEqual(file.suggested_filename, f"netcheck_report_{stamp}_r{run_id}.html")
+            self.assertIn("<h1>서초센터", file.path().read_text(encoding="utf-8"))
+
+        download(latest, start + 37)
+        page.locator(f'.cell[data-run="{first}"][data-history-id="bb1"]').click()
+        download(first, start + 3)
+        page.locator('.tabs [data-tab="settings"]').click()
+        page.locator("#sSite").fill("부산센터")
+        page.locator("#saveCfg").click()
+        expect(page.locator("#siteName")).to_have_text("부산센터")
+        page.locator('.tabs [data-tab="history"]').click()
+        download(first, start + 3)
+        code, result = self.app.handle_post("/api/excel_save", {"id": first})
+        self.assertEqual(code, 200, result)
+        workbook = load_workbook(result["path"], read_only=True)
+        self.addCleanup(workbook.close)
+        for cell in ("A1", "A2"):
+            self.assertTrue(workbook["요약"][cell].value.startswith("서초센터"))
+        self.assertEqual(self.errors, [])
+
+    def test_map_selection_does_not_conceal_a_fault_at_another_site(self):
+        from playwright.sync_api import expect
+
+        self.engine.driver.index = 17
+        for index in range(4):
+            self.engine.run_blocking("auto", now=time.time() - (3 - index) * 3600 - 35)
+        page = self.open_page()
+        page.get_by_role("button", name="장애 1대 보기").click()
+        page.get_by_role("button", name="개발망 6대 정상 6").click()
+        expect(page.locator("#topo .map-scope")).to_contain_text("구성도만 · 개발망 6대")
+        expect(page.locator("#fleetScope")).to_contain_text("전체 영역")
+        expect(page.locator(".status-selection strong")).to_have_text("전체 22대 중 장애 1대 · 서초")
+        rows = page.locator("#deviceList .row[data-dev]")
+        expect(rows).to_have_count(1)
+        expect(rows).to_have_attribute("data-dev", "bb3")
+        page.set_viewport_size({"width": 390, "height": 844})
+        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        page.get_by_role("button", name="전체 22대 보기").click()
+        expect(rows).to_have_count(22)
+        expect(page.locator("#topo .net-top-canvas [data-device]")).to_have_count(6)
+        self.assertEqual(self.errors, [])
+
+    def test_latest_fleet_refresh_reapplies_search_until_explicit_clear(self):
+        from playwright.sync_api import expect
+
+        first = self.engine.run_blocking("manual", now=time.time() - 120)
+        page = self.open_page()
+        search = page.locator("#deviceSearch")
+        rows = page.locator("#deviceList .row[data-dev]")
+        expect(rows).to_have_count(22)
+        search.fill("WLC-IN-01")
+        search.evaluate("field => field.setSelectionRange(1, 4)")
+        expect(rows).to_have_count(1)
+
+        def refresh():
+            latest = self.engine.run_blocking("auto")
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            expect(page.locator("#fleetScope")).to_contain_text(f"#{latest}")
+            expect(search).to_have_value("WLC-IN-01")
+            expect(search).to_be_focused()
+            self.assertEqual(search.evaluate("f => [f.selectionStart, f.selectionEnd]"), [1, 4])
+
+        refresh()
+        expect(rows).to_have_count(1)
+        expect(rows).to_have_attribute("data-dev", "wlc1")
+        cfg = self.engine.cfg.get()
+        next(d for d in cfg["devices"] if d["id"] == "wlc1")["enabled"] = False
+        self.engine.cfg.save(cfg)
+        refresh()
+        expect(rows).to_have_count(0)
+        expect(page.locator("#searchCount")).to_have_text("검색 결과 0대")
+        expect(page.locator("#deviceList")).to_contain_text("검색 조건에 맞는 장비가 없습니다")
+        page.locator("#clearSearch").click()
+        expect(search).to_have_value("")
+        expect(rows).to_have_count(21)
+        search.fill("WLC-IN-02")
+        page.locator('.tabs [data-tab="history"]').click()
+        page.locator(f'.cell[data-run="{first}"][data-history-id="bb1"]').click()
+        expect(page.locator(".report-run")).to_contain_text(f"회차 #{first}")
+        page.locator('.tabs [data-tab="devices"]').click()
+        expect(search).to_have_value("")
+        expect(rows).to_have_count(22)
+        self.assertEqual(self.errors, [])
+
     def test_raw_highlight_and_copy_use_literal_command_output(self):
         from playwright.sync_api import expect
         self.engine.run_blocking("manual", now=time.time() - 73 * 3600)
@@ -49,6 +150,39 @@ class SearchRefreshBrowser(LocalFixture):
                 self.assertEqual([s.lower() for s in marks], [word.lower()] * output.lower().count(word.lower()))
         page.locator("#rawCopy").click()
         self.assertEqual(page.evaluate("window.copiedOutput"), output)
+        self.assertEqual(self.errors, [])
+
+    def test_historical_preview_uses_saved_name_without_changing_report_target(self):
+        from playwright.sync_api import expect
+
+        cfg = self.engine.cfg.get()
+        first, current = "교체 전 백본", "신규 백본"
+        cfg["devices"][0]["name"] = first
+        self.engine.cfg.save(cfg)
+        old = self.engine.run_blocking("manual", now=time.time() - 3600)
+        cfg["devices"][0]["name"] = current
+        self.engine.cfg.save(cfg)
+        new = self.engine.run_blocking("auto")
+        page = self.open_page()
+        page.locator('.tabs [data-tab="history"]').click()
+        report = page.locator(".report-run")
+        preview = page.locator(".history-preview")
+        old_cell = page.locator(f'.cell[data-run="{old}"][data-history-id="bb1"]')
+        current_cell = page.locator(f'.cell[data-run="{new}"][data-history-id="bb1"]')
+        expect(report).to_contain_text(f"회차 #{new}")
+        old_cell.hover()
+        expect(preview).to_contain_text(first + " · 192.0.2.1 / 현재 · " + current)
+        expect(report).to_contain_text(f"회차 #{new}")
+        current_cell.focus()
+        expect(preview).not_to_contain_text(first)
+        current_cell.press("ArrowLeft")
+        expect(old_cell).to_be_focused()
+        expect(preview).to_contain_text(first + " · 192.0.2.1 / 현재 · " + current)
+        expect(report).to_contain_text(f"회차 #{new}")
+        old_cell.press("Enter")
+        expect(report).to_contain_text(f"회차 #{old}")
+        expect(page.locator(".history-scroll .lab").first).to_contain_text(first)
+        expect(preview).to_contain_text(first + " · 192.0.2.1 / 현재 · " + current)
         self.assertEqual(self.errors, [])
 
     def test_archive_preserves_input_selection_and_date_when_new_run_arrives(self):

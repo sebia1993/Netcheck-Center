@@ -45,6 +45,20 @@ class ArubaParsers(unittest.TestCase):
         self.assertEqual(d["total_active"], 813)
         self.assertEqual(P.parse_load_distribution(r("cluster_load_normal.txt"))["total_active"], 1015)
 
+    def test_partial_load_distribution(self):
+        sample = "self 192.0.2.11 0 -\npeer 192.0.2.12 - 12\npeer 192.0.2.13 10 5"
+        result = P.parse_load_distribution(sample)
+        self.assertEqual(result["rows"]["192.0.2.11"], {"active": 0, "standby": None})
+        self.assertEqual(result["rows"]["192.0.2.12"], {"active": None, "standby": 12})
+        self.assertIsNone(result["total_active"])
+        self.assertEqual(P.parse_load_distribution(sample + "\nTotal: Active Clients 0")["active_mismatch"]["sum"], 10)
+        self.assertEqual(P.parse_load_distribution("192.0.2.11 0 N/A")["total_active"], 0)
+        header = "IP Address       Active Clients    Standby Clients\n"
+        sample = header + "192.0.2.11       0\n192.0.2.12                         12"
+        self.assertEqual(P.parse_load_distribution(sample)["rows"], {
+            "192.0.2.11": {"active": 0, "standby": None}, "192.0.2.12": {"active": None, "standby": 12}})
+        self.assertEqual(P.parse_load_distribution("192.0.2.11 5")["rows"], {})
+
     def test_cpu_mem_uptime(self):
         self.assertEqual(P.parse_cpu_aruba(r("aos8_cpuload.txt"))["1m"], 16.3)
         self.assertEqual(P.parse_mem_aruba(r("aos8_memory.txt"))["used_pct"], 47.4)

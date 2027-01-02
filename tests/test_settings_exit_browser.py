@@ -48,6 +48,143 @@ class SettingsExitBrowser(LocalFixture):
         self.expect(self.page.get_by_role("heading", name="프로그램을 종료했습니다.")).to_be_visible()
         self.assertTrue(self.session.stopped.is_set())
 
+    def test_controller_display_labels_survive_unrelated_autosave_and_explicit_edits(self):
+        cfg = self.engine.cfg
+        settings = cfg.get()
+        settings["devices"] = [
+            dict(name="CORE-01", role="BB", host="192.0.2.10"),
+            dict(name="MM-01", role="MM", host="192.0.2.11", model_label="MM-기존"),
+            dict(name="WLC-IN-01", role="WLC", host="192.0.2.12", cluster="IN", model_label="WLC-기존"),
+        ]
+        original = cfg.save(settings)["devices"]
+        page = self.page
+        page.reload()
+        page.locator('[data-tab="settings"]').click()
+
+        def row(role):
+            return page.locator(f'#devBody tr[data-role="{role}"]:visible')
+
+        def save(edit, labels):
+            with page.expect_response("**/api/config") as response:
+                edit()
+            self.assertEqual(response.value.status, 200)
+            self.expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+            saved = ConfigStore(cfg.path).get()["devices"]
+            self.assertEqual([d.get("model_label") for d in saved[1:]], labels)
+            self.assertEqual([d["id"] for d in saved], [d["id"] for d in original])
+            for before, after in zip(original[1:], saved[1:]):
+                self.assertEqual({**after, "model_label":before["model_label"]}, before)
+
+        save(lambda: row("BB").locator('[data-f="name"]').fill("CORE-02"), ["MM-기존", "WLC-기존"])
+        page.locator('[data-tab="devices"]').click()
+        page.locator('[data-tab="settings"]').click()
+        for role in ("MM", "WLC"):
+            row(role).locator("summary").click()
+            self.expect(row(role).locator('[data-f="model_label"]')).to_have_value(role + "-기존")
+        save(lambda: row("MM").locator('[data-f="model_label"]').fill("MM-수정"), ["MM-수정", "WLC-기존"])
+        save(lambda: row("WLC").locator("[data-restore-model]").click(), ["MM-수정", None])
+        self.assertEqual(self.errors, [])
+
+    def test_refresh_guard_spans_pending_sending_and_failed_edits_until_ack(self):
+        page = self.page
+        note = page.locator("#devAutoNote")
+        self.accept = False
+        held = []
+        page.route("**/api/config", lambda route: held.append(route), times=1)
+
+        def cancel_refresh():
+            with page.expect_event("dialog", timeout=5000) as prompt:
+                page.evaluate("() => { setTimeout(() => location.reload(), 0); }")
+            self.assertEqual(prompt.value.type, "beforeunload")
+            self.expect(self.name).to_have_value("유선망 3호기")
+
+        self.name.click()  # Browsers only allow beforeunload prompts after user interaction.
+        self.name.fill("유선망 3호기")
+        self.expect(note).to_contain_text("자동 저장 대기")
+        cancel_refresh()
+        self.expect(note).to_contain_text("자동 저장 중")
+        cancel_refresh()
+        self.assertEqual(len(held), 1)
+        held[0].fulfill(status=500, json={"error": "저장 실패"})
+        self.expect(note).to_contain_text("저장 실패")
+        cancel_refresh()
+        page.locator("#retryDeviceSave").click()
+        self.expect(note).to_contain_text("자동 저장됨")
+        page.reload()
+        page.locator('[data-tab="settings"]').click()
+        self.expect(self.name).to_have_value("유선망 3호기")
+        self.assertEqual(len(self.dialogs), 3)
+        self.assertEqual(self.posts.count("/api/config"), 2)
+        self.assertEqual(self.errors, [])
+
+    def test_group_rename_saves_on_first_click_and_guards_edits(self):
+        page = self.page
+        self.accept = False
+        page.locator('[data-tab="devices"]').click()
+        topo = page.locator("#topo")
+        def edit():
+            topo.get_by_role("button", name="구성도 관리").click()
+            topo.get_by_role("button", name="그룹·소속 편집").click()
+        edit()
+        field = topo.get_by_label("백본 이름", exact=True)
+        field.click()
+        field.fill("연구팀")
+        # No Tab or blur between editing the text and clicking Save.
+        topo.get_by_role("button", name="구성도 저장").click()
+        self.expect(topo.get_by_role("status")).to_contain_text("저장했습니다")
+        self.assertEqual(self.posts.count("/api/config"), 1)
+        page.reload()
+        edit()
+        field = topo.get_by_label("연구팀 이름", exact=True)
+        field.click()
+        field.fill("MM")
+        topo.get_by_role("button", name="구성도 저장").click()
+        self.expect(topo.get_by_role("status")).to_contain_text("중복")
+        self.assertEqual(self.posts.count("/api/config"), 1)
+        field = topo.locator('input[aria-invalid="true"]').first
+        field.fill("다른 그룹")
+        self.expect(topo.get_by_role("status")).to_contain_text("저장되지")
+        with page.expect_event("dialog", timeout=4000) as prompt:
+            page.evaluate("() => { setTimeout(() => location.reload(), 0); }")
+        self.assertEqual(prompt.value.type, "beforeunload")
+        self.assertIn("다른 그룹", topo.locator("input").evaluate_all("nodes=>nodes.map(n=>n.value)"))
+        topo.get_by_role("button", name="취소", exact=True).click()
+        page.reload()
+        edit()
+        self.expect(topo.get_by_label("연구팀 이름", exact=True)).to_have_value("연구팀")
+        self.assertEqual(len(self.dialogs), 1)
+        self.assertEqual(self.errors, [])
+
+    def test_manual_edits_guard_reload_until_saved_or_reverted(self):
+        page = self.page
+        self.accept = False
+        title, notify = page.locator("#sSite"), page.locator("#rNotify")
+        saved = title.input_value()
+        title.fill("연구센터")
+        notify.click()
+        self.expect(page.locator("#settingsPending")).to_contain_text("2개")
+        page.get_by_role("tab", name="장비 현황").click()
+        with page.expect_event("dialog", timeout=4000) as prompt:
+            page.evaluate("() => { setTimeout(() => location.reload(), 0); }")
+        self.assertEqual(prompt.value.type, "beforeunload")
+        page.locator('[data-tab="settings"]').click()
+        self.expect(title).to_have_value("연구센터")
+        self.expect(page.locator("#settingsPending")).to_contain_text("2개")
+        title.fill(saved)
+        self.expect(page.locator("#settingsPending")).to_contain_text("1개")
+        notify.click()
+        self.expect(page.locator("#settingsPending")).to_be_hidden()
+        page.reload()
+        page.locator('[data-tab="settings"]').click()
+        title.fill("새 센터")
+        page.locator("#saveCfg").click()
+        self.expect(page.locator("#siteName")).to_have_text("새 센터")
+        self.expect(page.locator("#settingsPending")).to_be_hidden()
+        page.reload()
+        self.expect(page.locator("#siteName")).to_have_text("새 센터")
+        self.assertEqual(len(self.dialogs), 1)
+        self.assertEqual(self.errors, [])
+
     def test_quit_flushes_pending_name_and_stops_refresh(self):
         self.name.fill("수정한 백본")
         self.expect(self.page.locator("#devAutoNote")).to_contain_text("자동 저장 대기")

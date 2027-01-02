@@ -249,6 +249,7 @@ class Engine:
         with self._lock:
             return {
                 "running": self.running,
+                "admin_busy": self._admin_busy,
                 "run_started": self.run_started,
                 "run_trigger": self.run_trigger,
                 "progress": dict(self.progress),
@@ -2228,6 +2229,7 @@ class Engine:
     @staticmethod
     def _check_changes(prev: dict | None, cur: dict, ts: float) -> list[tuple]:
         """실제 관측으로만 장애를 닫고, 미수집 동안에는 마지막 이상 판정을 이어갑니다."""
+        from .evaluate import check
         from .parsers import interface_event_time, recovery_log
         from .target_history import update_targets
 
@@ -2249,6 +2251,21 @@ class Engine:
             unresolved.update(previous.get("unobserved_issues", {}))
             unresolved.update(previous.get("excluded_history", {}))
             current = {c["key"]: c for c in res["checks"]}
+            # Connectivity and Connection-Type have different evidence. Only
+            # a matching observer/peer reading can settle a type warning. The
+            # synthetic OK is local to history, never an extra visible check.
+            for checks in (previous_checks, current):
+                observed_type = checks.get("cluster", {}).get("observed_type")
+                if observed_type:
+                    checks[observed_type] = {"level": "ok"}
+            legacy = unresolved.get("cluster", {})
+            if legacy.get("summary", "").startswith("Connection-Type 변화:"):
+                # Older warnings had no reliable observer for the baseline.
+                # Retire this comparison without claiming a link recovery.
+                del unresolved["cluster"]
+                res["checks"].append(check("legacy_cluster_type", "이전 연결 방식", "info",
+                                           "이전 비교 기준의 수집 장비를 알 수 없어 복구 미확인",
+                                           [legacy["summary"]]))
             handled = update_targets(device_prev, cur, dev_id, previous_checks, current, ts, events)
             # The single wlog command supplies multiple derived evaluation
             # keys. A deliberately excluded command excludes those historical
@@ -2335,6 +2352,10 @@ class Engine:
                             c.get("evidence") or [], entry, c.get("last_ok"), c.get("since"))
 
                 if old and (level in (None, "info") or (level == "unknown" and old_level in ("warn", "crit"))):
+                    if key.startswith("cluster_type:") and not c:
+                        pending_check = check(key, old["label"], "unknown",
+                                              "같은 수집 장비의 측정값이 없어 복구 미확인", [old["summary"]])
+                        res["checks"].append({**pending_check, "partial": True})
                     # Keep only the fields used on resumption, outside this run's visible checks.
                     fields = ("level", "label", "summary", "evidence", "since", "last_ok")
                     res.setdefault("unobserved_issues", {})[key] = {k: old[k] for k in fields if k in old}
@@ -2435,8 +2456,10 @@ class Engine:
                 "error": "점검 회차 또는 지우기 대상이 변경되었습니다. 최신 점검 결과에서 다시 확인하세요."}
 
     def _check_admin_review(self, run: dict, run_id: int | None, devices: list[dict],
-                            preview: bool, review: dict | None) -> dict | None:
+                            preview: bool, review: dict | None, *, exclusions=None) -> dict | None:
         scope = {"run_id": run["id"], "devices": devices}
+        if exclusions:
+            scope["exclusions"] = exclusions
         for device in devices:
             # Netmiko selects transport from the driver type, even with an explicit TCP port.
             dtype = device["device_type"] or ""
@@ -2491,6 +2514,9 @@ class Engine:
                  if (item["device"], item["key"]) != (device_id, key) or item["target"] not in scope]
         items.extend({"device": device_id, "key": key, "target": target, "status": status}
                      for target, status in outcomes.items())
+        self._write_receipts(run_id, items)
+
+    def _write_receipts(self, run_id, items):
         save = getattr(self.store, "save_admin_receipts", None)
         if save:
             save(run_id, items)
@@ -2517,7 +2543,7 @@ class Engine:
         """관리자 확인 목록의 항목을 지웁니다.
         1) 설정 → 관리자 확인 지우기 명령이 있으면 장비에서 실행(예: Comware 'reset counters interface <포트>')
         2) 프로그램 기준(확인 시점의 카운터)을 지금 값으로 저장 → 이후 늘어난 것만 다시 목록에 오름"""
-        from .config import ConfigError, check_clear_command, check_clear_template, ssh_for
+        from .config import ConfigError, check_clear_command, check_clear_template, duplicate_device_ids, ssh_for
 
         if key not in self.ADMIN_KEYS:
             return {"ok": False, "error": "지울 수 없는 항목입니다."}
@@ -2529,6 +2555,9 @@ class Engine:
             return self._admin_conflict()
         if dev is None or res is None:
             return {"ok": False, "error": "장비 또는 점검 결과를 찾을 수 없습니다."}
+        if device_id in duplicate_device_ids(cfg["devices"]):
+            return {"ok": False, "conflict": True,
+                    "error": f"중복 IP 또는 호스트명 · {dev['host']} · 설정에서 중복을 해소한 뒤 초기화하세요."}
         chk = next((c for c in res.get("checks", []) if c.get("key") == key), None)
         items = (chk or {}).get("items") or []
         targets = [i["target"] for i in items if not target or i["target"] == target]
@@ -2702,7 +2731,7 @@ class Engine:
         장비마다 동시에, 장비 안에서는 명령을 차례로. 지운 뒤 프로그램 기준도 0부터 다시 셈."""
         from concurrent.futures import ThreadPoolExecutor
 
-        from .config import ConfigError, DEFAULTS, check_clear_template, ssh_for
+        from .config import ConfigError, DEFAULTS, check_clear_template, duplicate_device_ids, ssh_for
 
         cfg = self.cfg.get()
         try:
@@ -2715,21 +2744,27 @@ class Engine:
             return self._admin_conflict()
         results = (run or {}).get("devices") or {}
 
-        def unresolved_categories():
-            # A bulk command clears its entire category, even if just one
-            # interface was reserved by an earlier individual operation.
-            return {(item["device"], item["key"]) for item in self.admin_receipts(run["id"])
-                    if item["status"] in ("uncertain", "history_failed")} if run else set()
-
-        unresolved = unresolved_categories()
+        # Even one previously cleared interface overlaps a whole-category reset.
+        reserved = {(r["device"], r["key"]) for r in self.admin_receipts(run["id"])} if run else set()
         blocked = []
         plan: dict[str, tuple[dict, list[tuple[str, str]]]] = {}
         skipped: list[str] = []
+        exclusions = []
+
+        def exclude(device, reason, *, partial=False):
+            exclusions.append({"id": device["id"], "name": device["name"], "reason": reason, "partial": partial})
+
+        conflicts = duplicate_device_ids(cfg["devices"])
         for d in cfg["devices"]:
             res = results.get(d["id"])
             if not d.get("enabled", True) or d["role"] not in ("BB", "WLC"):
                 continue
+            if d["id"] in conflicts:
+                exclude(d, f"중복 IP 또는 호스트명 · {d['host']} · 설정에서 중복을 해소하세요.")
+                skipped.append(d["name"])
+                continue
             if not res or not res.get("connected"):
+                exclude(d, "접속 실패" if res else "점검 결과 없음")
                 skipped.append(d["name"])
                 continue
             cmds: list[tuple[str, str]] = []
@@ -2741,13 +2776,16 @@ class Engine:
                 cmd = ac["crc_aoss" if d.get("platform") == "aos-s" else "crc_comware"]
                 if cmd:
                     cmds.append(("crc", cmd))
-            excluded = [self.ADMIN_KEYS[k] for k, _ in cmds if (d["id"], k) in unresolved]
+            excluded = [self.ADMIN_KEYS[k] for k, _ in cmds if (d["id"], k) in reserved]
             if excluded:
-                blocked.append(f"{d['name']} ({d['id']}) · {', '.join(excluded)} · 개별 초기화 결과 또는 이력 미확인, 재점검 필요")
-                cmds = [(k, cmd) for k, cmd in cmds if (d["id"], k) not in unresolved]
+                reason = f"{', '.join(excluded)} · 이미 처리했거나 결과 미확인, 재점검 필요"
+                blocked.append(f"{d['name']} ({d['id']}) · {reason}")
+                cmds = [(k, cmd) for k, cmd in cmds if (d["id"], k) not in reserved]
+                exclude(d, reason, partial=bool(cmds))
             if cmds:
                 plan[d["id"]] = (d, cmds)
             elif not excluded:
+                exclude(d, "초기화 명령 미설정")
                 skipped.append(d["name"])
         skipped.extend(blocked)
         if blocked and not plan:
@@ -2756,16 +2794,17 @@ class Engine:
         if not plan:
             if review is not None:
                 return self._admin_conflict()
-            return {"ok": False, "error": "초기화할 장비가 없습니다. 최근 점검 결과와 초기화 명령을 확인하세요.",
+            reasons = " / ".join(f"{row['name']} · {row['reason']}" for row in exclusions)
+            return {"ok": False, "error": "초기화할 장비가 없습니다. " + (reasons or "최근 점검 결과와 초기화 명령을 확인하세요."),
                     "devices": 0, "controllers": 0, "backbones": 0, "commands": 0, "cleared": [],
                     "skipped": skipped, "errors": [], "uncertain": False}
 
         devices = [self._admin_device_scope(dev, [cmd for _, cmd in cmds]) for dev, cmds in plan.values()]
-        check = self._check_admin_review(run, run_id, devices, preview, review)
+        check = self._check_admin_review(run, run_id, devices, preview, review, exclusions=exclusions)
         if check is not None:
-            if blocked:
+            if skipped:
                 check["skipped"] = skipped
-                if check.get("conflict"):
+                if blocked and check.get("conflict"):
                     check["error"] += " 일괄 초기화 제외 · " + " / ".join(blocked)
             return check
 
@@ -2773,7 +2812,8 @@ class Engine:
 
         def one(did: str) -> dict[str, Any]:
             dev, cmds = plan[did]
-            out = {"device": did, "name": dev["name"], "role": dev["role"], "ran": [], "errors": [], "done": []}
+            out = {"device": did, "name": dev["name"], "role": dev["role"], "ran": [], "errors": [], "done": [],
+                   "outcomes": {}}
             observed, cred = self._admin_account_snapshot(dev)
             if observed != account_scopes[did]:
                 out["errors"].append("접속 계정이 바뀌었습니다. 다시 확인하세요.")
@@ -2790,15 +2830,22 @@ class Engine:
                 return out
             try:
                 for key, cmd in cmds:
-                    # A second process may have reserved this scope during login.
-                    if (did, key) in unresolved_categories():
-                        out["errors"].append(f"{self.ADMIN_KEYS[key]} 제외 · 개별 초기화 후 재점검 필요")
-                        continue
                     if self._admin_account_snapshot(dev)[0] != account_scopes[did]:
                         out["errors"].append("접속 계정이 바뀌었습니다. 다시 확인하세요.")
                         out["account_changed"] = True
                         break
+                    # Reserve one command at a time, durably and outside device I/O.
+                    # A timeout must not reserve the remaining, unsent commands.
+                    conflict = self._claim_clear(run["id"], did, key, {None})
+                    if conflict:
+                        if conflict.get("claim_failed"):
+                            out["claim_failed"] = True
+                            out["errors"].append(conflict["error"])
+                            break
+                        out["errors"].append(f"{self.ADMIN_KEYS[key]} 제외 · 이미 처리했거나 결과 미확인, 재점검 필요")
+                        continue
                     _, error, uncertain = transport.command(lambda: self._run_clear(session, cmd))
+                    out["outcomes"][key] = "uncertain" if uncertain else None if error else "done"
                     if error:
                         out["errors"].append(f"{cmd}: {error}")
                         if uncertain:
@@ -2823,7 +2870,7 @@ class Engine:
         errors = [f"{p['name']}: {'; '.join(p['errors'])}" for p in parts if p["errors"]]
         messages = errors[:4]
         if skipped:
-            messages.append(f"초기화 대상에서 {len(skipped)}대 제외")
+            messages.append(f"전체 또는 일부 명령 제외 {len(exclusions)}대")
         commands = sum(len(p["ran"]) for p in parts)
         result = {
             "ok": not errors and not skipped, "devices": len(parts),
@@ -2833,11 +2880,21 @@ class Engine:
             "commands": commands,
             "cleared": [{"device": p["device"], "keys": list(dict.fromkeys(p["done"]))}
                         for p in parts if p["done"]],
-            "skipped": skipped, "errors": errors, "error": "; ".join(messages),
+            "skipped": skipped, "exclusions": exclusions, "errors": errors, "error": "; ".join(messages),
         }
+        if any(p.get("claim_failed") for p in parts):
+            result["claim_failed"] = True
         try:
             self._save_bulk_history(run, parts)
         except Exception:
+            # Confirmed successes must remain blocked even if the event transaction
+            # rolls back. A second storage failure leaves the original reservation.
+            try:
+                atomic = getattr(self.store, "atomic", None)
+                with atomic() if atomic else self._lock:
+                    self._finish_bulk_receipts(run["id"], parts, history_failed=True)
+            except Exception:
+                log.error("일괄 초기화 결과 저장 실패 · 재점검 필요")
             if not report_history_failure:
                 raise
             log.error("일괄 초기화 이력 저장 실패 (장비 명령 성공 %d건)", commands)
@@ -2848,6 +2905,22 @@ class Engine:
             log.info("일괄 초기화 장비 %d대, 명령 %d개, 실패 %d대, 제외 %d대",
                      len(parts), commands, len(errors), len(skipped))
         return result
+
+    def _finish_bulk_receipts(self, run_id, parts, *, history_failed=False):
+        """Finalize just our claims in the caller's transaction, retaining other windows' work."""
+        outcomes = {(p["device"], key): status for p in parts for key, status in p["outcomes"].items()}
+        if not outcomes:
+            return
+        items = []
+        for item in self.admin_receipts(run_id):
+            scope = (item["device"], item["key"])
+            if item["target"] is None and scope in outcomes:
+                status = outcomes[scope]
+                if status is None:  # explicit rejection, no device change
+                    continue
+                item = dict(item, status="history_failed" if history_failed and status == "done" else status)
+            items.append(item)
+        self._write_receipts(run_id, items)
 
     def _save_bulk_history(self, run: dict, parts: list[dict]) -> None:
         """Persist confirmed categories and their history together."""
@@ -2873,6 +2946,7 @@ class Engine:
             if updates:
                 self.store.save_baselines(updates)
             self.store.add_events(events)
+            self._finish_bulk_receipts(run["id"], parts)
 
     # ------------------------------------------------------------- 직접 확인
     def inspection_revision(self, device: dict, expected: dict) -> str | None:

@@ -122,6 +122,7 @@ class Remote(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(st["remote_view"])
         self.assertEqual(st["credentials"], {})                       # 계정 정보 숨김
+        self.assertNotIn("credential_version", st)
         self.assertEqual(api("/api/run")[0], 200)
         self.assertEqual(api("/api/vrrp")[0], 200)
         for path in ("/api/config", "/api/credentials", "/api/console", "/api/quit", "/api/remote/password"):

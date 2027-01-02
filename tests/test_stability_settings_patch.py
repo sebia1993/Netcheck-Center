@@ -53,6 +53,19 @@ class SettingsIntent(unittest.TestCase):
                 {"id":"", "host":"192.0.2.3", "role":"BB", "protocol":"ssh", "port":2222}]})
         self.assertEqual(self.cfg.path.read_bytes(), before)
 
+    def test_omitted_model_label_is_not_an_explicit_clear(self):
+        rows = self.cfg.get()["devices"]
+        rows[1].update(role="WLC", model_label="운영 WLC")
+        rows = self.cfg.save({"devices": rows})["devices"]
+        draft = deepcopy(rows)
+        draft[1].pop("model_label")
+        draft[0]["name"] = "Backbone"
+        saved, _ = self.cfg.save_settings_patch({"devices": rows}, {"devices": draft})
+        self.assertEqual(saved["devices"][1]["model_label"], "운영 WLC")
+        draft[1]["model_label"] = ""
+        saved, _ = self.cfg.save_settings_patch({"devices": rows}, {"devices": draft})
+        self.assertNotIn("model_label", saved["devices"][1])
+
     def test_stale_other_row_has_no_write_authority(self):
         old=self.cfg.get()
         current=deepcopy(old);current["devices"][0]["enabled"]=False

@@ -24,7 +24,7 @@ from .cluster_overview import cluster_overview
 from .config import CREDENTIAL_PROFILES, ConfigError
 from .credentials import Credential
 from .engine import Engine
-from .report import render
+from .report import html_filename, render
 
 log = logging.getLogger("netcheck")
 MAX_BODY = 256 * 1024
@@ -219,7 +219,7 @@ class App:
             **self.engine.cfg.backup_status(),
             "remote": self.remote.status() if self.remote else {},
             "engine": self.engine.status(),
-            "credentials": self.engine.creds.status(),
+            **self.engine.creds.edit_snapshot(),
             "credential_profiles": CREDENTIAL_PROFILES,
             "keyring": self.engine.creds.keyring_available,
             "baseline_times": self.engine.store.baseline_times(),
@@ -228,6 +228,8 @@ class App:
             "device_images": device_images(self.images_dir),
             "vrrp_unacked": self.engine.store.vrrp_unacked(),
             "ifnet_pending": self._ifnet_pending(cfg),
+            "latest_event_id": (self.engine.store.latest_event_id()
+                                if callable(getattr(self.engine.store, "latest_event_id", None)) else None),
             "latest_history": (self.engine.store.latest_history()
                                if callable(getattr(self.engine.store, "latest_history", None)) else None),
             "latest_run_id": fleet_id,
@@ -274,6 +276,14 @@ class App:
             raw = st.get_raw(int(q["run"]), q["device"], q["cmd"])
             return (200, raw) if raw else (404, {"error": "원본 출력이 없습니다."})
         if path == "/api/trends":
+            if "identity" in q:
+                if set(q) != {"run", "device", "identity"} or q["identity"] != "1" or not q["device"]:
+                    raise ValueError("점검 회차와 장비를 확인하세요.")
+                run_id = int(q["run"])
+                if not 0 < run_id < 2**63:
+                    raise ValueError("점검 회차를 확인하세요.")
+                data = st.history_identity(run_id, q["device"])
+                return (200, data) if data is not None else (404, {"error": "장비 기록이 없습니다."})
             hours = float(q.get("hours", 24))
             if not math.isfinite(hours) or hours <= 0:
                 raise ValueError("추이 조회 시간은 유한한 양수여야 합니다.")
@@ -759,11 +769,17 @@ class App:
             ok = show_toast("무선망 통합 점검 알림 테스트", ["점검이 끝나면 이렇게 화면 오른쪽 아래에 알려 드립니다."], wait=True)
             return 200, {"ok": ok, "error": "" if ok else "Windows 알림을 띄우지 못했습니다(알림 설정이나 집중 모드를 확인하세요)."}
         if path == "/api/check":
-            if body.keys() - {"selections"}:
+            if body.keys() - {"selections", "credential_version"}:
                 return 400, {"error": "지원하지 않는 점검 요청입니다."}
             request_id = secrets.token_hex(16)
             try:
-                started = eng.start_check("manual", selections=body.get("selections"), request_id=request_id)
+                # Keep the explicit account choice valid through check admission.
+                with eng._lock:
+                    if ("credential_version" in body and
+                            body["credential_version"] != eng.creds.edit_snapshot()["credential_version"]):
+                        return 409, {"status": "credential_changed",
+                                     "error": "다른 창에서 공통 계정이 변경됐습니다. 계정을 확인한 뒤 점검하세요."}
+                    started = eng.start_check("manual", selections=body.get("selections"), request_id=request_id)
             except ValueError:
                 return 409,{"error":"일회성 항목 또는 장비 모델이 변경되었습니다. 점검 선택을 다시 확인하세요."}
             if not started:
@@ -775,9 +791,12 @@ class App:
                 return 400, {"error": "알 수 없는 계정 종류입니다."}
             # Engine._begin_run uses this lock for manual, scheduled and single-device checks.
             # A check arriving during a write must wait for it instead of missing its slot.
-            with eng._lock:
+            with eng._lock, eng.creds._lock:
                 if eng.running:
                     return 409, {"error": "점검이 끝난 뒤 접속 계정을 다시 저장하거나 지워 주세요."}
+                if body.get("credential_version") != eng.creds.edit_snapshot()["credential_version"]:
+                    return 409, {"status": "credential_changed",
+                                 "error": "다른 창에서 공통 계정이 변경됐습니다. 현재 계정을 다시 불러오세요."}
                 if body.get("clear"):
                     note = eng.creds.clear(profile)
                 else:
@@ -786,7 +805,7 @@ class App:
                     if not user or not pw:
                         return 400, {"error": "아이디와 비밀번호를 모두 입력하세요."}
                     note = eng.creds.set(profile, Credential(user, pw), bool(body.get("remember")))
-                return 200, {"ok": True, "note": note, "credentials": eng.creds.status()}
+                return 200, {"ok": True, "note": note, **eng.creds.edit_snapshot()}
         if path == "/api/config":
             try:
                 if body.get("action") == "retry_backup":
@@ -1087,10 +1106,9 @@ def make_handler(app: App):
                 run = app.engine.store.get_run(int(q["id"]) if q.get("id") else None)
                 if not run:
                     return self._send(404, {"error": "점검 기록이 없습니다."})
-                site = app.engine.cfg.get().get("site_name", "")
-                name = time.strftime("netcheck_report_%Y%m%d_%H%M.html", time.localtime(run["started"]))
+                name = html_filename(run)
                 disp = {"Content-Disposition": f'attachment; filename="{name}"'} if q.get("download") else {}
-                return self._send(200, render(run, site), "text/html; charset=utf-8", disp)
+                return self._send(200, render(run), "text/html; charset=utf-8", disp)
             if url.path.startswith("/api/"):
                 if not self._token_ok():
                     return self._send(403, {"error": "화면을 새로고침하세요(세션 만료)."})

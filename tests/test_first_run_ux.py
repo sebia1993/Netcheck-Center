@@ -652,6 +652,47 @@ class FirstRunBrowser(unittest.TestCase):
         self.assertEqual(self.settings_writes[-1], {"site_name", "retention_days"})
         self.assert_no_check()
 
+    def test_manual_check_confirms_the_shared_account_only_for_unsaved_changes(self):
+        from playwright.sync_api import expect
+
+        form = self.open_saved_settings()
+        page = self.page
+        run = page.locator("#runBtn")
+        prompt = page.get_by_role("dialog").filter(has_text="saved-operator")
+        original_open = self.driver.open
+        usernames = []
+
+        def observe(device, creds, ssh):
+            usernames.append(creds.username)
+            return original_open(device, creds, ssh)
+
+        self.enterContext(patch.object(self.driver, "open", observe))
+        form.locator("#user-shared").fill("next-operator")
+        form.locator("#pass-shared").fill("synthetic-draft")
+        expect(form.locator("[data-account-draft]")).to_contain_text("saved-operator")
+        run.click()
+        expect(prompt).to_be_visible()
+        prompt.get_by_text("취소", exact=True).click()
+        self.assert_no_check()
+        page.route("**/api/credentials", lambda route: route.fulfill(status=409, json={"error":"저장 실패"}))
+        run.click()
+        prompt.get_by_text("계정 저장 후 점검", exact=True).click()
+        expect(page.locator("#toast")).to_have_text("저장 실패")
+        self.assert_no_check()
+        page.unroute("**/api/credentials")
+        run.click()
+        prompt.get_by_text("기존 계정으로 점검", exact=True).click()
+        expect(run).to_be_enabled(timeout=15000)
+        self.assertEqual(usernames, ["saved-operator"])
+        self.assertEqual(self.engine.creds.get().username, "saved-operator")
+        run.click()
+        prompt.get_by_text("계정 저장 후 점검", exact=True).click()
+        expect(run).to_be_enabled(timeout=15000)
+        self.assertEqual(usernames, ["saved-operator", "next-operator"])
+        self.assertEqual(self.engine.creds.get().username, "next-operator")
+        self.assertEqual(self.checks, [None, None])
+        expect(form.locator("[data-account-draft]")).to_be_hidden()
+
     def test_inspection_allows_account_typing_and_preserves_draft_after_result_navigation(self):
         from playwright.sync_api import expect
 

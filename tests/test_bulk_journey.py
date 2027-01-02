@@ -86,6 +86,79 @@ class BulkJourney(unittest.TestCase):
         expect(page.locator("#tab-admin")).to_be_visible()
         return page
 
+    def test_duplicate_manual_entry_marks_both_rows_until_corrected(self):
+        from playwright.sync_api import expect
+
+        page = self.page
+        page.locator('.tabs [data-tab="settings"]').click()
+        page.locator("#addDev").click()
+        page.locator("#addManual").click()
+        row = page.locator("#devBody tr[data-id='']:not([data-slot])").last
+        row.locator("[data-f=name]").fill("백본 2호기")
+        row.locator("[data-f=host]").fill("192.0.2.1")
+        expect(page.locator("#devAutoNote")).to_contain_text("전체 저장 보류")
+        expect(page.locator("#devAutoNote")).to_contain_text("중복 IP")
+        expect(page.locator("#devAutoNote")).to_contain_text("구분 선택")
+        row.locator("[data-f=role]").select_option("BB")
+        expect(page.locator("#devAutoNote")).not_to_contain_text("구분 선택")
+        expect(page.locator("#devAutoNote")).to_contain_text("중복 IP")
+        expect(page.locator("#devBody .row-err [data-f=host][aria-invalid=true]")).to_have_count(2)
+        expect(page.locator("#devBody .row-err [data-address-note]:visible")).to_have_count(2)
+        expect(page.locator("#applyAddresses")).to_be_hidden()
+        self.assertEqual(len(self.engine.cfg.get()["devices"]), 3)
+        row.locator("[data-f=host]").fill("192.0.2.20")
+        expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+        expect(page.locator("#devBody .row-err")).to_have_count(0)
+        self.assertEqual(self.engine.cfg.get()["devices"][-1]["host"], "192.0.2.20")
+        existing = page.locator("#devBody [data-id=bb1]")
+        existing.locator("[data-f=host]").fill("192.0.2.20")
+        expect(page.locator("#devAutoNote")).to_contain_text("중복 IP")
+        expect(page.locator("#applyAddresses")).to_be_hidden()
+        existing.get_by_role("button", name="기존 주소 복원").click()
+        expect(existing.locator("[data-f=host]")).to_have_value("192.0.2.1")
+        expect(page.locator("#devBody .row-err")).to_have_count(0)
+
+    def test_legacy_duplicates_hold_resets_but_allow_unrelated_edits_and_commands(self):
+        import json
+        from nc.config import ConfigStore
+        from nc.demo import DEMO_CONFIG
+        from playwright.sync_api import expect
+
+        cfg = self.engine.cfg.get()
+        cfg["devices"] = [dict(d, host="192.0.2.1" if d["role"] == "BB" else d["host"])
+                          for d in DEMO_CONFIG["devices"] if d["id"] in ("bb1", "bb2", "wlc1")]
+        path = self.engine.cfg.path
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.engine.cfg = ConfigStore(path)
+        self.world.devices_provider = lambda: self.engine.cfg.get()["devices"]
+        self.world.index = 19
+        self.engine.run_blocking("manual", now=time.time()-60)
+        self.engine.run_blocking("manual", now=time.time()-30)
+        page = self._open()
+        page.set_viewport_size({"width": 1366, "height": 920})
+        expect(page.locator("#adminAddressConflict")).to_contain_text("중복 IP")
+        expect(page.locator("#adminList .admin-table")).to_contain_text("주소 중복")
+        expect(page.locator("#adminList [data-clear]")).to_have_count(0)
+        page.locator("#showAddressConflicts").click()
+        expect(page.locator("#addressConflicts")).to_contain_text("2대")
+        expect(page.locator("#devBody .row-err")).to_have_count(2)
+        page.locator("#addDev").click()
+        page.locator("#bulkDev").click()
+        page.locator("#bulkText").fill("BB ambiguous 192.0.2.1")
+        page.locator("#bulkApply").click()
+        expect(page.locator("#bulkNote")).to_contain_text("중복 IP")
+        page.locator("#pasteClose").click()
+        page.locator("#devBody [data-id=wlc1] [data-f=name]").fill("unrelated")
+        expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+        expect(page.locator("#addressConflicts")).to_be_visible()
+        page.locator('.tabs [data-tab="admin"]').click()
+        page.locator("#adminClearAll").click()
+        expect(page.locator("#bulkPanel")).to_contain_text("중복 IP")
+        expect(page.locator("#bulkPanel")).to_contain_text("초기화 1대 · 명령 2건")
+        page.locator("#bulkExecute").click()
+        expect(page.locator("#bulkResult")).to_be_visible()
+        self.assertEqual(self.commands, [("wlc1", RADIUS), ("wlc1", PORT)])
+
     def _individual_reset_and_reload(self, history_failure):
         from contextlib import nullcontext
         from unittest.mock import patch
@@ -122,6 +195,98 @@ class BulkJourney(unittest.TestCase):
 
     def test_individual_history_error_survives_reload(self):
         self._individual_reset_and_reload(True)
+
+    def test_individual_keyboard_cancel_survives_admin_poll_and_never_dispatches(self):
+        from nc.demo import DEMO_CONFIG
+        from playwright.sync_api import expect
+
+        cfg = self.engine.cfg.get()
+        cfg["devices"] = [d.copy() for d in DEMO_CONFIG["devices"] if d["id"] == "bb2"]
+        self.engine.cfg.save(cfg)
+        self.world.index = 19
+        self.engine.run_blocking("manual", now=time.time()-60)
+        self.engine.run_blocking("manual", now=time.time()-30)
+        page = self._open()
+        opener = page.locator("#adminList [data-clear]").first
+        opener.press("Enter")
+        modal = page.locator(".choose-wrap")
+        cancel = modal.get_by_role("button", name="취소")
+        expect(cancel).to_be_focused()
+        for keys, text in (("Tab", "초기화 후 활성 1대 재점검"), ("Shift+Tab", "취소"),
+                           ("Shift+Tab", "초기화만"), ("Tab", "취소")):
+            page.keyboard.press(keys)
+            expect(modal.get_by_role("button", name=text, exact=True)).to_be_focused()
+        old = opener.element_handle()
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_function("button => !button.isConnected", arg=old)
+        expect(cancel).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(modal).to_have_count(0)
+        expect(opener).to_be_focused()
+        opener.press("Enter")
+        expect(cancel).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(opener).to_be_focused()
+        self.assertEqual(self.commands, [])
+
+    def _bulk_reset_and_reload(self, timeout):
+        from nc.demo import DEMO_CONFIG
+        from playwright.sync_api import expect
+
+        cfg = self.engine.cfg.get()
+        cfg["devices"] = [d.copy() for d in DEMO_CONFIG["devices"] if d["id"] == "bb2"]
+        self.engine.cfg.save(cfg)
+        self.world.index = 19
+        self.engine.run_blocking("manual", now=time.time()-60)
+        run = self.engine.run_blocking("manual", now=time.time()-30)
+        if timeout:
+            self.uncertain = {RESET}
+        page = self._open()
+        page.locator("#adminClearAll").click()
+        page.locator("#bulkExecute").click()
+        expect(page.locator("#bulkResult")).to_contain_text(
+            "응답 미확정" if timeout else "초기화 성공 명령 1건")
+        page.locator("#bulkClose").click()
+        for step in ("closed", "reloaded", "another window"):
+            if step == "reloaded":
+                page.reload()
+                page.locator('.tabs [data-tab="admin"]').click()
+            elif step == "another window":
+                page = self._open()
+            expect(page.locator("#adminSummary")).to_contain_text(
+                "확인할 항목 1건" if timeout else "확인할 항목 0건")
+            expect(page.locator("#adminOutcome")).to_contain_text("점검 당시 카운터 경고 1건")
+            expect(page.locator("#adminOutcome")).to_contain_text(
+                "응답 미확정 1건" if timeout else "처리 완료 1건")
+            expect(page.locator("#adminList [data-clear], #bulkExecute")).to_have_count(0)
+            expect(page.locator("#adminClearAll")).to_be_disabled()
+            expect(page.locator("#adminRecheck")).to_be_enabled()
+            self.assertEqual(self.store.latest_fleet_run_id(), run)
+            self.assertEqual(self.commands, [("bb2", RESET)])
+
+    def test_bulk_timeout_survives_reload(self):
+        self._bulk_reset_and_reload(True)
+
+    def test_bulk_success_survives_reload(self):
+        self._bulk_reset_and_reload(False)
+
+    def test_preview_lists_disconnected_device_before_any_reset(self):
+        from nc.demo import DEMO_CONFIG
+        from playwright.sync_api import expect
+        config = self.engine.cfg.get()
+        config["devices"] = [d.copy() for d in DEMO_CONFIG["devices"] if d["id"] in ("bb1", "wlc1", "wlc2")]
+        self.engine.cfg.save(config)
+        self.world.index = 14
+        self.engine.run_blocking("manual", now=time.time() - 30)
+        page = self._open()
+        page.locator("#adminClearAll").click()
+        panel = page.locator("#bulkPanel")
+        expect(panel).to_contain_text("초기화 2대 · 명령 3건")
+        expect(panel).to_contain_text("제외 1대")
+        expect(panel).to_contain_text("WLC-IN-02 · 접속 실패")
+        expect(panel.locator("#bulkRecheckLabel")).to_contain_text("활성 3대 재점검")
+        expect(panel.locator("#bulkExecute")).to_be_enabled()
+        self.assertEqual(self.commands, [])
 
     def _preview(self):
         from playwright.sync_api import expect
@@ -187,6 +352,37 @@ class BulkJourney(unittest.TestCase):
         self.assertEqual([row for row in self.store.list_events() if row["kind"] == "admin"], events)
         return response.value.json(), events
 
+    def test_other_window_refreshes_admin_events_without_resetting_search_or_target(self):
+        from playwright.sync_api import expect
+
+        other = self._open()
+        other.set_viewport_size({"width": 1400, "height": 900})
+        other.locator('.tabs [data-tab="history"]').click()
+        events = other.locator("#historyRuns .events")
+        expect(events).to_contain_text("기록된 변화가 없습니다")
+        other.locator(f'.cell[data-run="{self.old}"]').first.click()
+        expect(other.locator(".report-run")).to_contain_text(f"회차 #{self.old}")
+        other.locator("[data-find-history]").click()
+        field = other.locator('[data-search-history] input[name="run"]')
+        field.fill("123")
+        other.route("**/api/events?*", lambda r: r.fulfill(status=503, json={"error": "조회 실패"}))
+        result, rows = self._execute(self._preview())
+        self.assertEqual(result["commands"], 3)
+        other.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        expect(events).to_contain_text("상태 변화 기록을 불러오지 못했습니다")
+        expect(events).not_to_contain_text("기록된 변화가 없습니다")
+        other.unroute("**/api/events?*")
+        other.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        for row in rows:
+            expect(events).to_contain_text(row["text"])
+        expect(events).to_contain_text("장비별 작업 기록 2건")
+        expect(field).to_have_value("123")
+        expect(field).to_be_focused()
+        expect(other.locator(".report-run")).to_contain_text(f"회차 #{self.old}")
+        other.locator("#backLatest").click()
+        other.locator('.tabs [data-tab="admin"]').click()
+        expect(other.locator("#adminOutcome")).to_contain_text("처리 완료 3건 (장비 2대)")
+
     def test_close_reopen_and_double_click_resets_healthy_targets_once_and_refreshes_history(self):
         from playwright.sync_api import expect
 
@@ -211,6 +407,10 @@ class BulkJourney(unittest.TestCase):
         self.assertCountEqual(self.commands, [("bb1", RESET), ("wlc1", RADIUS), ("wlc1", PORT)])
         self.assertEqual(self.world.index, 2)
         self.assertEqual(self.store.latest_fleet_run_id(), self.latest)
+        page.locator("#bulkClose").click()
+        expect(page.locator("#adminClearAll")).to_be_disabled()
+        expect(page.locator("#adminOutcome")).to_contain_text("점검 당시 카운터 경고 0건")
+        expect(page.locator("#adminRecheck")).to_be_enabled()
         page.locator('.tabs [data-tab="history"]').click()
         for row in events:
             expect(page.locator("#historyRuns .events")).to_contain_text(row["text"])

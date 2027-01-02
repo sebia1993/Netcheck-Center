@@ -34,7 +34,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from .cluster_overview import cluster_overview, report_members
 from .admin_overview import observation_view
 from .evaluate import LEVEL_LABEL, fmt_uptime, worst
-from .report import check_breakdown, inspection_label, unobserved_notes
+from .report import check_breakdown, inspection_label, report_site, unobserved_notes
 from .target_history import partial_cpu, partial_memory
 
 FONT = "맑은 고딕"
@@ -433,6 +433,7 @@ def _vrrp_sheet_rows(sheet: Sheet, device: dict) -> None:
 
 def build_workbook(run: dict, site: str, thresholds: dict, raw: Callable[[str, str], dict | None]) -> bytes:
     run = observation_view(run)
+    site = report_site(run)
     started = time.strftime("%Y-%m-%d %H:%M", time.localtime(run["started"]))
     s = run["summary"]
     from .config import MAIN_SITE

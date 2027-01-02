@@ -99,6 +99,8 @@
 
   const historicalRun = () => !!(S.run && (S.viewing || (S.latestId && S.run.id !== S.latestId)));
   const reportReady = id => !!id && S.run?.id === id && !S.runSelection && !S.runError && !S.failCount;
+  const canExport = id => reportReady(id) && !S.manualCheck && !S.loadingCheck;
+  const reportState = () => S.failCount ? "offline" : canExport(S.run?.id) ? "ready" : "locked";
   const sameEndpoint = (a, b) => !!a && !!b && ["host", "role", "port", "protocol", "platform"].every(
     key => a[key] == null || b[key] == null || a[key] === b[key]);
   function devicesOrdered(snapshot = historicalRun()) {
@@ -455,6 +457,10 @@
     const changed = newest && newest !== S.latestId;
     const historyId = S.st.latest_history?.id;
     const historyChanged = historyId && historyId !== S.historyId;
+    const eventsChanged = S.st.latest_event_id != null && S.st.latest_event_id !== S.eventId;
+    const busy = S.st.engine.running || S.st.engine.admin_busy;
+    if (busy) S.vrrpNeedsRefresh = true;
+    if (S.tab === "history" && S.historyVrrp) updateVrrpActions();
     if (historyChanged && S.archive) {
       // Invalidate results (and any in-flight response), not the user's draft.
       const {day, run, draft} = S.archive;
@@ -465,16 +471,19 @@
       S.latestId = newest;
       if (!first) S.pendingNotify = newest;
     }
-    const historyWasUnavailable = !!(S.auxFailed?.trends || S.auxFailed?.events);
+    const priorFailures = {...S.auxFailed};
     const auxUpdated = await Promise.all([
       changed || historyChanged || S.auxFailed?.trends ? loadTrends() : null,
-      changed || historyChanged || S.auxFailed?.events ? loadEvents() : null,
-      changed || reconnected || S.auxFailed?.vrrp || S.st.vrrp_unacked !== S.vrrp?.unacked ? loadVrrp() : null,
+      changed || historyChanged || eventsChanged || S.auxFailed?.events ? loadEvents() : null,
+      changed || reconnected || S.auxFailed?.vrrp || (S.vrrpNeedsRefresh && !busy) ||
+        S.st.vrrp_unacked !== S.vrrp?.unacked ? loadVrrp() : null,
     ]);
     if (request !== S.stateRequest) return;
     S.historyId = historyId;
+    if (auxUpdated[1]) S.eventId = S.st.latest_event_id;
+    if (!busy && auxUpdated[2]) S.vrrpNeedsRefresh = false;
     if (JSON.stringify(oldRechecks) !== JSON.stringify(S.st.account_rechecks)) auxUpdated.push(true);
-    if (!historyWasUnavailable && (S.auxFailed?.trends || S.auxFailed?.events)) auxUpdated.push(true);
+    if (["trends", "events", "vrrp"].some(key => !priorFailures[key] && S.auxFailed?.[key])) auxUpdated.push(true);
     if (S.historyExpiry && S.historyExpiry < S.st.engine.now && S.tab === "history" && !S.historyVrrp)
       renderHistory();
     // 최신 ID를 봤더라도 결과 요청이 실패했다면 다음 폴링에서 같은 회차를 다시 읽음.
@@ -541,7 +550,11 @@
       const run = await api(`/api/run?overview=1${target ? `&id=${target}` : ""}`);
       if (request !== S.runRequest) return false;
       if (target && run?.id !== target) throw new Error("점검 결과를 찾을 수 없습니다.");
-      if (S.run?.id !== run?.id) {
+      // A background refresh stays in the same fleet view. Manual completion
+      // supplies a target ID and explicit navigation still resets the filters.
+      const refreshingFleet = !explicit && id == null && !S.viewing &&
+        S.run?.trigger !== "device-recheck" && run?.trigger !== "device-recheck";
+      if (S.run?.id !== run?.id && !refreshingFleet) {
         S.deviceFilter = null;
         S.previousDeviceSearch = "";
         $("#deviceSearch").value = "";
@@ -703,23 +716,52 @@
     const octets = host.split(".");
     return octets.length === 4 && octets.every(o => /^(?:0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255);
   }
+  const rowAddress = tr => $("[data-f=host]",tr).value.trim();
   function reviewAddresses(showNotice = true) {
-    const previous = new Map(settingsBase.devices.map(d => [d.id, d.host]));
+    const previous = new Map(settingsBase.devices.map(d => [d.id, d]));
     const changes = [], errors = [];
-    for (const tr of devTrs()) {
+    const rows = devTrs(), conflicts = new Map();
+    const numbered = new Map(rows.filter(tr => !isEmptyTemplate(tr)).map((tr, i) => [tr, i + 1]));
+    let legacy = 0, untyped = false;
+    for (const [address, group] of addressGroups(rows, rowAddress)) {
+      if (group.length < 2) continue;
+      const added = group.some(tr => {
+        const old = previous.get(tr.dataset.id);
+        return !old || managementAddress(old.host) !== address ||
+          old.port !== Number($("[data-f=port]", tr).value || 22) ||
+          old.protocol !== $("[data-f=protocol]", tr).value;
+      });
+      if (!added) legacy += group.length;
+      const positions = group.slice(0, 3).map(tr => numbered.get(tr) + "행").join(" · ");
+      const text = "중복 IP 또는 호스트명 · " + positions + (group.length > 3 ? " 외 " + (group.length - 3) + "행" : "");
+      for (const tr of group) conflicts.set(tr, {added, text});
+    }
+    const warning = $("#addressConflicts");
+    warning.hidden = !legacy;
+    warning.textContent = legacy ? "IP 또는 호스트명이 중복된 장비 " + legacy + "대 · 해당 주소의 카운터 초기화를 보류합니다. 주소를 수정하거나 중복 장비를 삭제하세요." : "";
+    for (const tr of rows) {
       const field = $("[data-f=host]", tr), host = field.value.trim();
-      const old = previous.get(tr.dataset.id);
+      const old = previous.get(tr.dataset.id)?.host;
       const changed = old && host.toLowerCase() !== old.toLowerCase();
       const invalid = (/^[\d.]+$/.test(host) && !validIPv4(host)) ||
         (host && !/^[A-Za-z0-9.:\-]{1,253}$/.test(host));
       const missing = !host && (old || (!tr.dataset.slot && $("[data-f=enabled]",tr).checked));
       const message = $("[data-address-note]", tr);
-      field.setAttribute("aria-invalid", String(!!(invalid || missing)));
-      tr.classList.toggle("row-err", !!(invalid || missing));
-      message.hidden = !invalid && !missing && !changed;
+      const duplicate = conflicts.get(tr);
+      const role = $("[data-f=role]", tr);
+      if (!role.value) {
+        role.setAttribute("aria-invalid", "true");
+        untyped = true;
+      }
+      message.id = "address-note-" + tr.dataset.rowKey;
+      field.setAttribute("aria-describedby", message.id);
+      field.setAttribute("aria-label", ($("[data-f=name]", tr).value.trim() || "새 장비") + " 접속 IP");
+      field.setAttribute("aria-invalid", String(!!(invalid || missing || duplicate)));
+      tr.classList.toggle("row-err", !!(invalid || missing || duplicate || !role.value));
+      message.hidden = !invalid && !missing && !changed && !duplicate;
       message.textContent = invalid ? "올바른 IP 또는 호스트명을 입력하세요." :
-        missing ? "IP 입력 중" : changed ? old + " → " + host : "";
-      if (invalid || missing) errors.push({tr, missing, old});
+        missing ? "IP 입력 중" : duplicate ? duplicate.text : changed ? old + " → " + host : "";
+      if (invalid || missing || duplicate?.added || !role.value) errors.push({tr, missing, old, duplicate});
       if (changed) {
         changes.push({tr, old, host});
         const undo = document.createElement("button");
@@ -739,6 +781,8 @@
     if (showNotice && errors.length) {
       const first = errors[0];
       note.textContent = "장비 목록 전체 저장 보류 · " + errors.length + "행 확인 필요" +
+        (first.duplicate ? " · " + first.duplicate.text : "") +
+        (untyped ? " · 새 장비의 구분 선택 필요" : "") +
         (first.missing && first.old ? " · IP 입력 중 · 이전 주소 유지" : "");
     } else if (showNotice && changes.length) {
       note.textContent = "기존 주소 변경 " + changes.length + "대 · 주소 변경 적용 시 새 장비로 등록되어 비교 기준이 달라집니다.";
@@ -757,6 +801,7 @@
     const devices = rows.filter((d) => d.host || (d.name && !d.enabled));
     const submitted = devTrs().filter(tr => $("[data-f=host]", tr).value.trim() || (!$("[data-f=enabled]",tr).checked && $("[data-f=name]",tr).value.trim() && !tr.dataset.slot));
     deviceSaving = true;
+    $("#devAutoNote").textContent = "자동 저장 중… 저장 완료 후 새로고침하세요.";
     $("#applyAddresses").disabled = true;
     updateRosterControls();
     try {
@@ -766,6 +811,7 @@
       acknowledgeDeviceRows(submitted, devices, res.config, res.saved_device_ids);
       bindDevRows();
       S.devDirty = deviceEdit!==edit;
+      if (appliedPasteEdit && edit >= appliedPasteEdit) clearPasteDraft(true);
       renderBar();renderVerdict();renderTopo();renderDeviceAccountStates();
       void refreshAccountReview();
       $("#retryDeviceSave").hidden = true;
@@ -798,7 +844,7 @@
     const body = $("#devBody");
     if (body && !body.dataset.autosave) {
       body.dataset.autosave = 1;
-      if (S.devDirty) reviewAddresses();
+      reviewAddresses(!!S.devDirty);
       $("#applyAddresses").onclick = () => {
         clearTimeout(devSaveTimer);
         void saveDevices(true);
@@ -897,6 +943,7 @@
   function renderBar() {
     if (S.closed) return;
     const st = S.st; if (!st) return;
+    updateVrrpActions();
     renderBackupStatus();
     renderCheckProgress(st.engine);
     if (S.tab === "devices") renderReadiness();
@@ -971,7 +1018,13 @@
       if ($("#recheckText").textContent !== label) $("#recheckText").textContent = label;
     }
     const excel = $("#excelBtn");
-    excel.disabled = !reportReady(S.run?.id) || !!S.manualCheck || !!S.loadingCheck;
+    excel.disabled = !canExport(S.run?.id);
+    // A failed state poll only refreshes the bar. Keep already-open report
+    // actions (including direct remote download links) in sync with Excel.
+    if (S.tab === "history" && !S.historyVrrp) {
+      const actions = $("#historyRuns [data-report-state]");
+      if (actions && actions.dataset.reportState !== reportState()) renderHistory();
+    }
     $("#excelLabel").textContent = S.run ? `${historicalRun() ? full(S.run.started) : hm(S.run.started)} 엑셀 ${REMOTE ? "다운로드" : "열기"}` : "엑셀 보고서";
     excel.title = S.run ? `${full(S.run.started)} 점검 #${S.run.id} 엑셀 보고서` : "점검 완료 후 보고서를 열 수 있습니다.";
     $("#runLabel").textContent = e.running ? "점검 중" : needsSetup ? "계정 입력하기" : !S.latestId && active ? `${active}대 점검 시작` : "지금 점검";
@@ -1027,7 +1080,7 @@
 
   async function openExcel(id) {
     if (!S.run && !id) { toast("점검 기록이 없습니다. 먼저 ‘지금 점검’을 누르세요."); return; }
-    if (!reportReady(id) || S.manualCheck || S.loadingCheck) return;
+    if (!canExport(id)) return;
     if (REMOTE) { location.href = `/report.xlsx?id=${id || S.run.id}&t=${encodeURIComponent(window.NC_TOKEN)}`; return; }
     toast("엑셀 보고서를 만드는 중…");
     try {
@@ -1070,6 +1123,7 @@
   $("#extraCheckBtn").addEventListener("click", () => startManualCheck(true));
   async function startManualCheck(withExtras) {
     if (!S.st || S.startCheckRequest || S.manualCheck || S.loadingCheck || S.st.engine.running || S.failCount) return;
+    if (savingCredential) { toast("계정 저장이 끝난 뒤 점검하세요."); return; }
     if (deviceSaving || deletingDevices || changingTarget || S.devDirty) {
       toast("장비 변경 내용을 저장한 뒤 점검하세요.");
       return;
@@ -1092,6 +1146,23 @@
         if (selections === null) return;
         body = {selections};
       }
+      const form = $$("#tab-settings .cred").find(f => f.dataset.profile === "shared");
+      if (form && sharedAccountDraft(form)) {
+        const version = form.dataset.version;
+        if (form.dataset.conflict || version !== S.st.credential_version) {
+          toast("다른 창에서 변경된 공통 계정을 다시 불러온 뒤 점검하세요.");
+          gotoCredentials();
+          return;
+        }
+        const choice = await choose(`공통 계정 변경사항이 있습니다. 현재 저장된 계정은 ${S.st.credentials.shared.username}입니다.\n장비별 예외 계정은 그대로 사용합니다.`, [
+          {label:"계정 저장 후 점검", value:"save", primary:true},
+          {label:"기존 계정으로 점검", value:"existing"},
+          {label:"취소", value:null, ghost:true},
+        ]);
+        if (!choice || !form.isConnected || S.failCount || S.st.engine.running) return;
+        body.credential_version = choice === "save" ? await changeCredential(form, false, true) : version;
+        if (!body.credential_version || S.failCount || S.st.engine.running) return;
+      }
       const pending = S.manualCheck = {requestId:null, stay:false};
       S.checkError = "";
       S.completedCheck = null;
@@ -1108,6 +1179,7 @@
       schedulePoll();
     } catch (e) {
       S.manualCheck = null;
+      if (e.statusCode === "credential_changed") await refreshState();
       toast(e.message);
     } finally {
       S.startCheckRequest = false;
@@ -1705,6 +1777,7 @@
     $("#fleetScope").textContent = selected
       ? `${S.runSelection ? "이전 결과" : selected.trigger === "device-recheck" ? "단독 재점검" : historicalRun() ? "선택한 점검" : "최근 점검"} #${selected.id} · ${selected.summary?.total_devices ?? Object.keys(selected.devices || {}).length}대`
         + (!active.length && selected.started ? ` · 측정 ${full(selected.started)}` : "")
+        + (selected.trigger === "device-recheck" ? "" : " · 전체 영역")
       : failedFleetDetail() ? "장비별 상세 조회 실패" : `첫 점검 대상 ${active.length}대`;
     roster.hidden = !show;
     const local = !REMOTE && !S.st.engine.demo;
@@ -1759,13 +1832,16 @@
     const query = ($("#deviceSearch").value || "").trim().toLowerCase();
     const devs = query ? matches.filter(d => [d.name, d.host].some(value =>
       String(value || "").toLowerCase().includes(query))) : matches;
-    $("#searchTools").hidden = !all.length;
+    $("#searchTools").hidden = !all.length && !query;
     $("#clearSearch").hidden = !query;
     $("#searchCount").textContent = query ? `검색 결과 ${devs.length}대` : "";
-    const filterBar = filtered ? `<div class="status-selection"><strong>${LV[filtered]} ${matches.length}대</strong>
+    // A map area never narrows the saved run. Use only recorded site names here.
+    const oneSite = filtered && matches[0]?.site && matches.every(d => d.site === matches[0].site);
+    const subset = filtered && S.run.trigger !== "device-recheck" ? `전체 ${all.length}대 중 ` : "";
+    const filterBar = filtered ? `<div class="status-selection"><strong>${subset}${LV[filtered]} ${matches.length}대${oneSite ? " · " + esc(matches[0].site) : ""}</strong>
       <button class="btn small" id="clearDeviceFilter">${query ? "상태 필터 해제" : `전체 ${all.length}대 보기`}</button>
       ${S.previousDeviceSearch ? `<button class="btn small" id="restoreDeviceSearch" title="${esc(S.previousDeviceSearch)}">${esc(fitName(S.previousDeviceSearch, 15))} 검색 복원</button>` : ""}</div>` : "";
-    if (all.length && query && !devs.length) {
+    if (query && !devs.length && (all.length || S.run)) {
       el.innerHTML = filterBar + '<p class="empty">검색 조건에 맞는 장비가 없습니다.</p>';
       return;
     }
@@ -1878,20 +1954,27 @@
       const ci = info.get(name) || {};
       const standalone = overview?.standalone.includes(name) ?? ci.standalone;
       const total = overview?.totals[name];
-      const leader = ms.find((m) => m.role === "Leader");
+      const mismatch = overview?.mismatches?.[name];
+      const distribution = overview?.distribution?.[name];
+      const conflict = overview?.conflicts?.[name];
+      const sourceChange = overview?.source_changes?.[name];
+      const leader = ci.leader || ms.find((m) => m.role === "Leader")?.name;
+      const source = ci.membership_source && ci.load_source && ci.membership_source !== ci.load_source
+        ? `멤버 조회 ${ci.membership_source} · 분배 조회 ${ci.load_source}`
+        : ci.source ? `수집 ${ci.source}` : "";
       const mmGap = ms.some(m => m.mm_coverage === "unavailable");
       const measured = ms.filter(m => count(m.active)).length;
       // Compare each series on one scale within this cluster. A missing
       // standby reading must not erase a valid active count (or vice versa).
       const samples = ms.flatMap(m => [m.active, m.standby]).filter(count);
       const maxC = samples.length ? Math.max(...samples) : null;
-      const series = (name, value) => {
+      const series = (name, value, partial) => {
         const known = count(value);
         const width = known && maxC ? value * 100 / maxC : 0;
         const bar = known ? `<i style="width:${width}%"></i>` : "";
         return `<div class="client-series ${name.toLowerCase()}${known ? "" : " unavailable"}">
           <span>${name}</span><span class="client-track" aria-hidden="true">${bar}</span>
-          <b>${known ? num(value) : "확인 불가"}</b></div>`;
+          <b>${known ? num(value) : partial ? "미수집" : "확인 불가"}</b></div>`;
       };
       const model = ci.model || ms.find((m) => m.model)?.model || "";
       const rows = ms.map((m) => {
@@ -1908,7 +1991,7 @@
           <td>${esc(m.mm_status || mmLabels[m.mm_coverage] || "확인 불가")}${m.config_state && m.config_state !== "UPDATE SUCCESSFUL" ? `<div class="note">${esc(m.config_state)}</div>` : ""}</td>
           <td>${esc(m.state || (m.state_unreported ? "멤버 등록 확인 · 연결 상태 미제공" : "확인 불가"))}${m.role ? ` <span class="note">(${esc(m.role)})</span>` : ""}</td>
           <td>${esc(m.conn || "-")}</td>
-          <td><div class="cbar">${series("Active", a)}${series("Standby", sb)}</div></td>
+          <td><div class="cbar">${series("Active", a, m.partial_load)}${series("Standby", sb, m.partial_load)}</div></td>
         </tr>`;
       }).join("");
       if (standalone) {
@@ -1917,19 +2000,23 @@
           <div class="table-scroll" role="region" aria-label="${esc(name)} 컨트롤러 상태 표" tabindex="0"><table class="grid"><thead><tr><th>WLC</th><th>상태 및 원인</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
       }
       return `<div class="group"><div class="group-head"><h2>${name ? `WLC ${esc(name)} 클러스터` : "WLC 클러스터"}</h2>
-          <span class="hint">${ms.length}대${model ? ` · ${esc(model)}` : ""}${ci.source ? ` · 수집 ${esc(ci.source)}` : ""}</span></div>
+          <span class="hint">${ms.length}대${model ? ` · ${esc(model)}` : ""}${source ? ` · ${esc(source)}` : ""}</span></div>
+        ${typeof sourceChange === "string" ? `<p class="cluster-coverage">${esc(sourceChange)}</p>` : ""}
         <div class="cluster-top">
           <div class="stat"><div class="k">Active Client</div><div class="v">${count(total) ? num(total) + "<small> 명</small>" : "확인 불가"}${measured < ms.length ? `<small> · ${measured}/${ms.length}대 수집</small>` : ""}</div></div>
           <div class="stat"><div class="k">클러스터 연결</div><div class="v">${observedCount(ms, "state", "CONNECTED")}</div></div>
           <div class="stat"><div class="k">MM 보고 Up</div><div class="v">${observedCount(ms, "mm_status", "Up")}</div></div>
-          <div class="stat"><div class="k">Leader</div><div class="v" style="font-size:18px">${esc(leader?.name || "확인 불가")}</div></div>
+          <div class="stat"><div class="k">Leader</div><div class="v" style="font-size:18px">${typeof conflict === "string" ? "역할 확인 필요" : esc(leader || "확인 불가")}</div></div>
         </div>
+        ${typeof conflict === "string" ? `<p class="cluster-coverage partial">${esc(conflict)}</p>` : ""}
+        ${typeof distribution === "string" ? `<p class="cluster-coverage partial">${esc(distribution)}</p>` : ""}
+        ${typeof mismatch === "string" ? `<p class="cluster-coverage partial">${esc(mismatch)} · Client 분배를 확인할 수 없습니다. 다시 점검하세요.</p>` : ""}
         ${mmGap ? '<p class="cluster-coverage partial">MM 보고 확인 불가 · WLC 상태는 직접 점검과 클러스터 연결 결과를 기준으로 표시합니다. 이전 장애는 복구가 확인될 때까지 유지합니다.</p>' : ""}
         <div class="table-scroll" role="region" aria-label="${esc(name || "WLC")} 클러스터 상태 표" tabindex="0"><table class="grid"><thead><tr><th>WLC</th><th>상태 및 원인</th><th>MM 보고</th><th>클러스터</th><th>Connection-Type</th>
           <th>Client 분배 (명) <span class="client-scale">${maxC == null ? "측정값 없음" : maxC ? `0 – ${num(maxC)}` : "측정값 0명"}</span></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
     };
     const soloN = overview?.standalone.length;
-    el.innerHTML = (overview?.label ? `<p class="cluster-coverage${overview.missing.length ? " partial" : ""}">${esc(overview.label)}${soloN ? ` · 단독 운영 ${soloN}개 묶음 제외` : ""}</p>` : "")
+    el.innerHTML = (overview?.label ? `<p class="cluster-coverage${overview.missing.length || Object.keys(overview.distribution || {}).length ? " partial" : ""}">${esc(overview.coverage_label ?? overview.label)}${soloN ? ` · 단독 운영 ${soloN}개 묶음 제외` : ""}</p>` : "")
       + names.map(block).join("")
       + `<div class="legend"><span>MM 수집 · ${esc(s.mm_source || "-")}</span></div>`;
     $$("tr[data-dev]", el).forEach((tr) => tr.addEventListener("click", () => openDrawer(tr.dataset.dev, true)));
@@ -1968,16 +2055,20 @@
     const a = S.archive;
     const values = a?.draft || a;
     const list = (a?.runs || []).map(r => `<button type="button" class="btn small" data-older-run="${r.id}"
-      aria-pressed="${r.id === S.run?.id}">회차 #${r.id} · ${full(r.started)} · ${r.trigger === "device-recheck" ? "단독 1대" : "전체"} · ${LV[r.overall]}</button>`).join("");
+      aria-pressed="${r.id === S.run?.id}">${r.inGrid ? "최근 표 · " : ""}회차 #${r.id} 보기 · ${full(r.started)} · ${r.trigger === "device-recheck" ? "단독 1대" : "전체"} · ${LV[r.overall]}</button>`).join("");
+    const filtered = a?.day || a?.run;
+    const message = filtered
+      ? (list ? "검색 결과에서 회차를 선택하면 보고서 대상이 바뀝니다." : "조건에 맞는 점검이 없습니다. 날짜와 회차 번호를 확인하세요.")
+      : (list ? "최근 표에 없는 점검입니다. 회차를 선택하면 보고서 대상이 바뀝니다." : "최근 표 외에 보관된 점검이 없습니다.");
     return `<p><button class="btn small" data-find-history aria-expanded="${!!a}">${a ? "이전 점검 접기" : "이전 점검 찾기"}</button></p>${a ? `
+      <p class="note">날짜나 회차 번호를 입력하면 최근 표를 포함한 전체 이력에서 찾습니다.</p>
       <form class="archive-search" data-search-history>
         <label>점검 날짜<input type="date" class="input" name="day" value="${esc(values.day)}"></label>
         <label>회차 번호<input type="text" inputmode="numeric" pattern="[1-9][0-9]*" maxlength="19" class="input" name="run" value="${esc(values.run)}" placeholder="예) 105"></label>
-        <button class="btn small primary" ${a.loading ? "disabled" : ""}>검색</button>
+        <button class="btn small primary" type="submit">검색</button>
         <button class="btn small" type="button" data-clear-search>전체 보기</button>
       </form>
-      <p class="note" role="status">${a.loading ? "찾는 중…" : a.error ? "이전 점검을 불러오지 못했습니다. 다시 검색하세요." :
-        list ? "최근 표에 없는 점검입니다. 회차를 선택하면 보고서 대상이 바뀝니다." : "최근 표 외에 조건에 맞는 점검이 없습니다."}</p>
+      <p class="note" role="status">${a.loading ? "찾는 중…" : a.error ? "이전 점검을 불러오지 못했습니다. 다시 검색하세요." : message}</p>
       <div class="older-runs">${list}${a.more ? `<button type="button" class="btn small" data-more-history ${a.loading ? "disabled" : ""}>이전 점검 더 보기</button>` : ""}</div>` : ""}`;
   }
 
@@ -1988,7 +2079,8 @@
     renderHistory();
     // At most 48 runs are already visible. Read one extra unseen record
     // for paging, even if the machine clock changed between two runs.
-    const params = new URLSearchParams({limit: String(49 + recent.size)});
+    const filtered = !!(day || run);
+    const params = new URLSearchParams({limit: String(49 + (filtered ? 0 : recent.size))});
     if (more) params.set("before", String(prior[prior.length - 1].id));
     if (day) {
       const start = new Date(day + "T00:00:00");
@@ -1999,9 +2091,11 @@
     if (run) params.set("run", run);
     try {
       const runs = await api("/api/runs?" + params);
-      const older = runs.filter(r => !recent.has(r.id));
-      query.runs = prior.concat(older.slice(0,48));
-      query.more = older.length > 48;
+      // Browsing the archive avoids duplicates. A search covers every run,
+      // including those already in the grid, without changing the selection.
+      const matches = filtered ? runs : runs.filter(r => !recent.has(r.id));
+      query.runs = prior.concat(matches.slice(0,48).map(r => ({...r, inGrid:recent.has(r.id)})));
+      query.more = matches.length > 48;
     } catch { query.error = true; }
     query.loading = false;
     if (query !== S.archive || S.tab !== "history" || S.historyVrrp) return;
@@ -2035,6 +2129,15 @@
     return null;
   }
 
+  function historyIdentity(snapshot, current, fallback = "점검 당시 이름 미기록") {
+    const name = snapshot?.name || fallback;
+    const address = snapshot?.host && name !== snapshot.host ? snapshot.host : "";
+    const changed = current && (name !== current.name || snapshot?.host !== current.host);
+    const today = changed ? "현재 · " + current.name + (current.host !== snapshot?.host ? " · " + current.host : "") : "";
+    const title = name + (address ? " · " + address : "") + (today ? " / " + today : "");
+    return {name, address, today, title};
+  }
+
   function bindHistoryGrid(el, columns, prior) {
     const scroll = $(".history-scroll", el);
     if (!scroll || !columns) return;
@@ -2048,6 +2151,27 @@
     if (!entry) return;
     const preview = $(".history-preview span", el);
     let highlighted = [];
+    // Fetch only the inspected identity, never the full run or its raw outputs.
+    // The cell retains its resolved label for the life of this rendered grid.
+    async function loadIdentity(cell) {
+      const {run, historyId, historyDetail} = cell.dataset;
+      if (!historyDetail || cell.dataset.loading) return;
+      cell.dataset.loading = "1";
+      const current = S.st.config.devices.find(d => d.id === historyId);
+      let who;
+      try {
+        const saved = await api(`/api/trends?run=${run}&device=${encodeURIComponent(historyId)}&identity=1`);
+        who = historyIdentity(saved, current).title;
+        delete cell.dataset.historyDetail;
+      } catch {
+        who = historyIdentity(null, current, "점검 당시 이름 확인 불가").title;
+      } finally {
+        delete cell.dataset.loading;
+      }
+      if (!cell.isConnected) return;
+      cell.setAttribute("aria-label", who + historyDetail);
+      if (highlighted[0] === cell) preview.textContent = cell.getAttribute("aria-label");
+    }
     function inspect(cell) {
       const i = cells.indexOf(cell);
       if (i < 0) return;
@@ -2055,6 +2179,7 @@
       highlighted = [cell, times[i % columns], rows[Math.floor(i / columns)]];
       highlighted.forEach(n => n.classList.add("inspecting"));
       preview.textContent = cell.getAttribute("aria-label");
+      if (cell.dataset.historyDetail) void loadIdentity(cell);
     }
     // Handlers belong to this rendered grid. Preview never fetches a run or
     // changes the report target. Only native button activation can do that.
@@ -2123,7 +2248,7 @@
       return void findHistory(recent, S.archive.day, S.archive.run, false, true);
     S.historyExpiry = runs.length ? Math.min(...runs.map(([, t]) => t)) + 48 * 3600 : null;
     const curId = S.run?.id;
-    const locked = !reportReady(curId);
+    const locked = !canExport(curId);
     let grid = "";
     if (S.auxFailed?.trends) {
       grid = '<div class="empty" role="alert"><b>점검 이력을 불러오지 못했습니다.</b><button class="btn small" data-retry-history>이력 다시 불러오기</button></div>';
@@ -2145,26 +2270,23 @@
         const map = new Map((S.trends[d.id] || []).map((p) => [p.run, p]));
         const snapshot = S.run?.devices?.[d.id];
         const current = S.st.config.devices.find(device => device.id === d.id);
-        const selected = snapshot || current || d;
-        const changed = snapshot && current && (snapshot.name !== current.name || snapshot.host !== current.host);
-        const address = selected.host && selected.name !== selected.host ? selected.host : "";
-        const identity = address ? selected.name + " · " + address : selected.name;
-        const today = changed ? "현재 · " + current.name + (current.host !== snapshot.host ? " · " + current.host : "") : "";
-        const title = identity + (today ? " / " + today : "");
-        grid += `<div class="lab${changed ? " renamed" : ""}" title="${esc(title)}">${esc(selected.name)}${changed ?
+        const {name, address, today, title} = historyIdentity(snapshot || current || d, current);
+        grid += `<div class="lab${today ? " renamed" : ""}" title="${esc(title)}">${esc(name)}${today ?
           `<small>${esc(address)}</small><small>${esc(today)}</small>` : ""}</div>`;
         runs.forEach(([rid, t]) => {
           const p = map.get(rid); const st = p ? p.status : "";
           const absent = singles.has(rid) ? "대상 아님" : "기록 없음";
           const cpu = p ? " / " + historyMetric(p,"cpu","CPU") : "";
           const mem = p ? " / " + historyMetric(p,"mem","메모리") : "";
-          const who = rid === curId ? title : changed ? `선택 회차 #${curId} 기준 ${title}` : identity;
-          const label = `${esc(who)} · 회차 #${rid} · ${full(t)} · ${singles.has(rid) ? "단독 재점검 · " : ""}${p ? LV[st] : absent}${cpu}${mem}`;
+          const lookup = p && (rid !== curId || !snapshot);
+          const who = lookup ? historyIdentity(null, current, "점검 당시 이름 확인 전").title : title;
+          const detail = ` · 회차 #${rid} · ${full(t)} · ${singles.has(rid) ? "단독 재점검 · " : ""}${p ? LV[st] : absent}${cpu}${mem}`;
+          const label = esc(who + detail);
           if (!p) {
             grid += `<button class="cell" disabled aria-label="${label}" title="${label}">${singles.has(rid) ? absent : "–"}</button>`;
             return;
           }
-          grid += `<button type="button" class="cell ${st} ${rid === curId ? "sel" : ""}" data-run="${rid}" data-history-id="${esc(d.id)}" tabindex="-1" aria-pressed="${rid === curId}" aria-label="${label}">${marks[st] || "–"}</button>`;
+          grid += `<button type="button" class="cell ${st} ${rid === curId ? "sel" : ""}" data-run="${rid}" data-history-id="${esc(d.id)}" ${lookup ? `data-history-detail="${esc(detail)}"` : ""} tabindex="-1" aria-pressed="${rid === curId}" aria-label="${label}">${marks[st] || "–"}</button>`;
         });
       });
       grid += `</div></div>`;
@@ -2173,18 +2295,21 @@
     const ev = S.auxFailed?.events ? '<p role="alert">상태 변화 기록을 불러오지 못했습니다.</p><button class="btn small" data-retry-history>기록 다시 불러오기</button>'
       : S.events.length ? S.events.map((e) => `<div class="ev-item ${e.level}"><time title="발견한 점검">${hm(e.ts)}<br>${md(e.ts)}</time><div class="t">${eventText(e)}${whenHtml(e.occ_ts, e.last_ok, e.ts, e.kind, /가동시간.*(재시작|재부팅)/.test(e.text))}</div></div>`).join("")
       : `<div class="ev-item"><time></time><div class="t">기록된 변화가 없습니다.</div></div>`;
+    const adminEvents = !S.auxFailed?.events && S.events.filter(e => e.kind === "admin").length;
     const active = document.activeElement?.closest("#historyRuns .cell[data-run]");
     const editing = document.activeElement?.closest("[data-search-history] input");
     const prior = active && {...active.dataset, top:active.closest(".history-scroll").scrollTop};
     el.innerHTML = `<div class="hist-wrap"><div class="heat"><div class="group-head" style="margin-bottom:12px"><h2>최근 48시간 · 최대 48회</h2>${runs.length && !S.auxFailed?.trends ? '<span class="hint" id="historyGuide">마우스나 방향키로 미리보기 · 클릭 또는 Enter로 보고서 대상 변경</span>' : ""}</div>
       ${S.run ? `<p class="report-run" role="status">보고서 대상 <b>회차 #${S.run.id} · ${full(S.run.started)}</b> · ${S.run.trigger === "device-recheck" ? "장비 1대 단독 재점검" : historicalRun() ? "과거 결과" : "최신 결과 · 전체 점검"}</p>` : ""}
-      <div class="actions" style="justify-content:flex-start">${S.run && !REMOTE ? '<button class="btn small" data-reports>보고서 폴더 열기</button>' : ""}${S.run ? (locked
-        ? `<button class="btn small" disabled>이 회차 보고서 열기</button><button class="btn small" disabled>${DESKTOP ? "보고서 파일로 저장" : "보고서 HTML 저장"}</button>`
+      ${S.run && S.failCount ? '<p class="note" role="status">연결 확인 중입니다. 연결되면 보고서를 다시 열거나 저장할 수 있습니다.</p>' : ""}
+      <div class="actions" data-report-state="${reportState()}" style="justify-content:flex-start">${S.run && !REMOTE ? `<button class="btn small" data-reports ${locked ? "disabled" : ""}>보고서 폴더 열기</button>` : ""}${S.run ? (locked
+        ? `<button class="btn small" ${LOCAL ? 'data-local-report="open"' : ""} disabled>이 회차 보고서 열기</button><button class="btn small" ${LOCAL ? 'data-local-report="save"' : ""} disabled>${DESKTOP ? "보고서 파일로 저장" : "보고서 HTML 저장"}</button>`
         : DESKTOP ? `<button class="btn small" data-report="open">이 회차 보고서 열기</button><button class="btn small" data-report="save">보고서 파일로 저장</button>`
         : LOCAL ? '<button class="btn small" data-local-report="open">이 회차 보고서 열기</button><button class="btn small" data-local-report="save">보고서 HTML 저장</button>'
         : `<a class="btn small" href="/report?id=${S.run.id}&t=${encodeURIComponent(window.NC_TOKEN)}" target="_blank" rel="noopener">이 회차 보고서 열기</a>
       <a class="btn small" href="/report?id=${S.run.id}&download=1&t=${encodeURIComponent(window.NC_TOKEN)}">보고서 HTML 저장</a>`) : ""}</div>${grid}</div>
-      <div class="events"><h3>상태 변화 기록 <span class="hint">전체 회차 · 최근 80건까지</span></h3>${ev}</div></div>`;
+      <div class="events"><h3>상태 변화 기록 <span class="hint">전체 회차 · 최근 80건까지</span></h3>
+        ${adminEvents ? `<p class="hint">표시 중인 장비별 작업 기록 ${adminEvents}건</p>` : ""}${ev}</div></div>`;
     bindHistoryGrid(el, runs.length, prior);
     const search = $("[data-search-history]", el);
     if (editing && search) {
@@ -2205,6 +2330,7 @@
     search?.addEventListener("submit", e => {
       e.preventDefault();
       const fields = new FormData(e.target);
+      if (S.archive?.loading && fields.get("day") === S.archive.day && fields.get("run") === S.archive.run) return;
       findHistory(recent, fields.get("day"), fields.get("run"));
     });
     $("[data-clear-search]", el)?.addEventListener("click", () => findHistory(recent));
@@ -2218,17 +2344,21 @@
       await Promise.all([S.auxFailed?.trends && loadTrends(), S.auxFailed?.events && loadEvents()]);
       if (S.tab === "history" && !S.historyVrrp) renderHistory();
     }));
-    $("[data-reports]", el)?.addEventListener("click", async () => { try { const r = await api("/api/open_reports", {}); toast(`보고서 폴더: ${r.path}`); } catch (e) { toast(e.message); } });
+    $("[data-reports]", el)?.addEventListener("click", async () => {
+      if (!canExport(curId)) return;
+      try { const r = await api("/api/open_reports", {}); toast(`보고서 폴더: ${r.path}`); }
+      catch (e) { toast(e.message); }
+    });
     $$('a[href^="/report?"]', el).forEach(a => a.addEventListener("click", event => {
-      if (!reportReady(curId)) event.preventDefault();
+      if (!canExport(curId)) event.preventDefault();
     }));
     $$("[data-local-report]", el).forEach(b => b.addEventListener("click", async () => {
-      if (!reportReady(curId)) return;
+      if (!canExport(curId)) return;
       try { await LOCAL.report(curId, b.dataset.localReport === "save"); }
       catch (error) { toast(error.message); }
     }));
     $$("[data-report]", el).forEach((b) => b.addEventListener("click", async () => {
-      if (!reportReady(curId)) return;
+      if (!canExport(curId)) return;
       const api = pv(); if (!api) { toast("잠시 후 다시 눌러 주세요."); return; }
       try {
         const r = b.dataset.report === "open" ? await api.open_report(S.run.id) : await api.save_report(S.run.id);
@@ -2292,11 +2422,50 @@
     return { crc: dev.platform === "aos-s" ? ac.crc_aoss : ac.crc_comware, radius: ac.radius, port: ac.port }[key] || "";
   }
 
-  function adminReceipt(it) {
+  function managementAddress(value) {
+    const host = (value || "").trim().toLowerCase();
+    if (!host.includes(":")) return host.replace(/\.+$/, "");
+    try {
+      const key = new URL("http://[" + host + "]/").hostname;
+      const mapped = key.match(/^\[::ffff:([\da-f]+):([\da-f]+)\]$/);
+      return mapped ? mapped.slice(1).flatMap(word => [parseInt(word, 16) >> 8, parseInt(word, 16) & 255]).join(".") : key;
+    } catch (_) { return host; }
+  }
+  function addressGroups(rows, readHost) {
+    const groups = new Map();
+    for (const row of rows) {
+      const key = managementAddress(readHost(row));
+      if (!key) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    }
+    return groups;
+  }
+
+  function currentReceipts() {
     const receipts = S.st?.admin_receipts;
-    if (historicalRun() || !receipts || receipts.run_id !== S.run?.id) return null;
-    return receipts.items.find(r => r.device === it.dev.id && r.key === it.check.key &&
+    return !historicalRun() && receipts?.run_id === S.run?.id ? receipts?.items || [] : [];
+  }
+
+  function adminReceipt(it) {
+    return currentReceipts().find(r => r.device === it.dev.id && r.key === it.check.key &&
       (r.target === null || r.target === it.target))?.status || null;
+  }
+
+  function adminOutcome(receipts, items, blocked) {
+    if (!receipts.length) return "";
+    const results = [`점검 당시 카운터 경고 ${items.length}건`];
+    for (const [key, label] of [["done","처리 완료"], ["uncertain","응답 미확정"], ["history_failed","이력 저장 실패"]]) {
+      const group = receipts.filter(r => r.status === key);
+      if (group.length) results.push(`${label} ${group.length}건 (장비 ${new Set(group.map(r => r.device)).size}대)`);
+    }
+    const unresolved = receipts.filter(r => r.status !== "done");
+    const detail = unresolved.map(r => `${S.run.devices[r.device]?.name || r.device} · ${ADMIN_KIND[r.key] || r.key}`);
+    return `<div id="adminOutcome" role="status">
+      <b>${results.join(" · ")}</b>
+      ${unresolved.length ? `<div class="warn">${esc([...new Set(detail)].join(", "))} · 재전송하지 말고 재점검하세요.</div>` : ""}
+      <div class="hint">${blocked ? "처리한 항목과 겹쳐 일괄 작업을 보류합니다. " : ""}아래 수치는 점검 당시 값입니다. 재점검하면 새 측정값이 표시됩니다.</div>
+    </div>`;
   }
 
   // 미확정·이력 실패는 경고 건수에 남기되 동일 명령을 다시 보내지 않는다.
@@ -2333,7 +2502,7 @@
     const pick = await choose(`점검 #${runId} · ${title}\n\n${lines.join("\n\n")}`, [
       { label: adminRecheckLabel(deviceCommand), value: "recheck", primary: true },
       { label: deviceCommand ? "초기화만" : "갱신만", value: "only" },
-      { label: "취소", value: null, ghost: true },
+      { label: "취소", value: null, ghost: true, initial: true },
     ]);
     if (!pick) return null;
     if (!canClearAdmin(runId)) throw new Error(changed);
@@ -2393,6 +2562,15 @@ ${lines.join("\n\n")}`,[
   const BULK_PATH = "/api/admin/clear_all";
   const staleBulk = "점검 회차나 접속 상태가 변경되었습니다. 닫은 뒤 최신 결과에서 일괄 작업을 다시 열어 주세요.";
 
+  function bulkExclusions(exclusions) {
+    return [false, true].flatMap(partial => {
+      const rows = (exclusions || []).filter(d => d.partial === partial);
+      if (!rows.length) return [];
+      const details = rows.map(d => d.name + " · " + d.reason).join(" / ");
+      return [(partial ? "일부 명령 제외 " : "제외 ") + rows.length + "대 · " + details];
+    });
+  }
+
   function renderBulk() {
     const work = S.bulk;
     const panel = $("#bulkPanel");
@@ -2410,6 +2588,9 @@ ${lines.join("\n\n")}`,[
     }
     work.rendered = work.phase;
     const rows = work.review?.devices || [];
+    const commands = rows.reduce((n,d) => n + d.commands.length, 0);
+    const exclusions = bulkExclusions(work.review?.exclusions);
+    if (!exclusions.length && work.skipped?.length) exclusions.push("일괄 작업 제외 · " + work.skipped.join(" / "));
     const warningDevices = new Set(adminItems().map(item => item.dev.id));
     const list = rows.map(d => {
       const host = d.host.includes(":") ? `[${d.host}]` : d.host;
@@ -2426,8 +2607,8 @@ ${lines.join("\n\n")}`,[
       <button class="btn small" id="bulkClose" ${busy ? "disabled" : ""}>닫기</button></div>
       ${closed ? `<p id="bulkResult" role="status">${esc(work.message)}</p>` : ""}
       ${work.phase === "loading" ? '<p role="status">초기화 대상을 확인하는 중…</p>' : ""}
-      ${!closed && work.skipped?.length ? `<p class="note" role="status">일괄 작업 제외 · ${esc(work.skipped.join(" / "))}</p>` : ""}
-      ${list ? `<p><b>${rows.length}대</b> · 경고가 없는 장비도 포함될 수 있습니다. 아래 명령은 장비 카운터를 직접 초기화합니다. 이력으로 카운터를 복원할 수 없습니다.</p>
+      ${!closed ? exclusions.map(line => `<p class="note" role="status">${esc(line)}</p>`).join("") : ""}
+      ${list ? `<p><b>초기화 ${rows.length}대 · 명령 ${commands}건</b> · 경고가 없는 장비도 포함될 수 있습니다. 아래 명령은 장비 카운터를 직접 초기화합니다. 이력으로 카운터를 복원할 수 없습니다.</p>
         <ul class="bulk-targets">${list}</ul>` : ""}
       ${ready || busy ? `<div class="actions">
         <label class="check"><input type="checkbox" id="bulkRecheck" ${work.recheck ? "checked" : ""} ${busy ? "disabled" : ""}> <span id="bulkRecheckLabel">${adminRecheckLabel(true)}</span></label>
@@ -2437,7 +2618,7 @@ ${lines.join("\n\n")}`,[
       if (S.bulk !== work || work.phase === "sending") return;
       S.bulk = null;
       renderAdmin();
-      $("#adminClearAll")?.focus?.();
+      ($("#adminClearAll")?.disabled ? $("#adminRecheck") : $("#adminClearAll"))?.focus?.();
     });
     if (ready) $("#bulkExecute").addEventListener("click", () => submitBulk(work));
     if (!busy && S.tab === "admin") $("#bulkHeading")?.focus?.();
@@ -2466,7 +2647,8 @@ ${lines.join("\n\n")}`,[
     const lines = [`초기화 성공 명령 ${result.commands || 0}건`];
     if (result.history_failed) lines.push("이력 저장 실패 · 장비에서 처리된 명령은 취소되지 않습니다. 재전송하지 말고 재점검하세요.");
     if (result.uncertain) lines.push("응답 미확정 · 명령을 다시 보내지 말고 장비 상태를 재점검하세요.");
-    if (result.skipped?.length) lines.push(`제외 ${result.skipped.length}대 · ${result.skipped.join(", ")}`);
+    if (result.exclusions?.length) lines.push(...bulkExclusions(result.exclusions));
+    else if (result.skipped?.length) lines.push(`제외 ${result.skipped.length}대 · ${result.skipped.join(", ")}`);
     if (result.errors?.length) lines.push(`오류 ${result.errors.length}대 · ${result.errors.join("\n")}`);
     else if (result.error && !result.history_failed && !result.skipped?.length) lines.push(result.error);
     if (recheck) lines.push(result.recheck ? "재점검을 시작했습니다." : "재점검을 시작하지 못했습니다.");
@@ -2500,11 +2682,10 @@ ${lines.join("\n\n")}`,[
       }
     }
     work.message ||= "응답 미확정 · 이력과 장비 상태를 확인하세요.";
+    // Refresh the same run's durable receipts before exposing any actions again.
+    await Promise.all([loadEvents(), refreshState()]);
     work.phase = "ended";
     renderBulk();
-    // A reset can write to the existing run. A new run is not required to refresh the log.
-    await loadEvents();
-    await refreshState();
     if (S.tab === "history") renderHistory();
     schedulePoll();
   }
@@ -2543,6 +2724,7 @@ ${lines.join("\n\n")}`,[
     renderBulk();
     if (S.bulk) return;
     const el = $("#adminList");
+    const focusedClear = el.querySelector?.("[data-clear]:focus");
     const coverage = S.run?.admin_overview;
     const verified = coverage?.complete > 0 && !Object.keys(coverage.gaps).length;
     const items = adminItems();
@@ -2556,9 +2738,16 @@ ${lines.join("\n\n")}`,[
     const runId = S.run?.id;
     const writable = canClearAdmin(runId);
     const th = S.run?.summary?.thresholds || {};
-    const devices = (S.st?.config?.devices || []).filter((d) => d.enabled !== false && S.run?.devices?.[d.id]?.connected);
-    const wlc = devices.filter((d) => d.role === "WLC" && (clearCmdFor(d, "radius") || clearCmdFor(d, "port"))).length;
-    const bb = devices.filter((d) => d.role === "BB" && clearCmdFor(d, "crc")).length;
+    const roster = S.st?.config?.devices || [];
+    const conflicts = new Set([...addressGroups(roster, d => d.host).values()]
+      .filter(group => group.length > 1).flat().map(d => d.id));
+    const devices = roster.filter((d) => d.enabled !== false && S.run?.devices?.[d.id]?.connected);
+    const receipts = currentReceipts();
+    const categories = devices.filter(d => !conflicts.has(d.id)).flatMap(d => (d.role === "WLC" ? ["radius","port"] : d.role === "BB" ? ["crc"] : [])
+      .filter(key => clearCmdFor(d,key)).map(key => ({device:d.id,key})));
+    // Bulk commands affect the entire category even when a previous action covered only one port.
+    const blocked = categories.length > 0 && categories.every(c =>
+      receipts.some(r => r.device === c.device && r.key === c.key));
     const rows = items.map((it, i) => {
       const cmd = clearCmdFor(it.dev, it.check.key);
       const status = adminReceipt(it);
@@ -2569,10 +2758,12 @@ ${lines.join("\n\n")}`,[
         control = `<strong class="warn">${reason}</strong><div class="hint">재전송하지 말고 재점검하세요.</div>`;
       } else if (clearedRow(it)) {
         control = '<span class="badge neutral">처리 완료 · 다음 점검에 반영</span>';
+      } else if (writable && conflicts.has(it.dev.id)) {
+        control = '<strong class="warn-t">주소 중복 · 초기화 보류</strong>';
       } else if (writable) {
         const title = cmd ? "장비에서 실행: " + cmd.replace("{target}", it.target)
           : "장비에 초기화 명령을 보내지 않고 앱의 비교 기준만 갱신합니다.";
-        control = `<button class="btn small" data-clear="${i}" title="${esc(title)}">${cmd ? "장비 카운터 초기화" : "앱 비교 기준 갱신"}</button>`;
+        control = `<button class="btn small" data-clear="${i}" data-clear-run="${runId}" title="${esc(title)}">${cmd ? "장비 카운터 초기화" : "앱 비교 기준 갱신"}</button>`;
       }
       return `<tr class="${it.level}">
         <td><span class="badge ${it.level}">${LV[it.level] || it.level}</span></td>
@@ -2586,13 +2777,16 @@ ${lines.join("\n\n")}`,[
     el.innerHTML = `<div class="card admin-card">
       <div class="group-head"><h2>포트·RADIUS</h2>
         <span id="adminSummary" ${!coverage?.complete && !pending && !incomplete ? "hidden" : ""}>${coveredSummary(counts, coverage)}</span>
-        ${writable && (wlc || bb) ? `<button class="btn small" id="adminClearAll" aria-controls="bulkPanel" style="margin-left:auto">일괄 작업</button>` : ""}</div>
+        ${writable && categories.length ? `<button class="btn small" id="adminClearAll" aria-controls="bulkPanel" style="margin-left:auto" ${blocked ? 'disabled aria-describedby="adminOutcome"' : ""}>일괄 작업</button>` : ""}</div>
       ${adminCoverage(coverage)}
-      ${writable && items.some(it => adminReceipt(it)) ? `<button type="button" class="btn small" id="adminRecheck">활성 장비 전체 재점검</button>` : ""}
+      ${adminOutcome(receipts, items, blocked)}
+      ${writable && conflicts.size ? `<p class="note warn-t" id="adminAddressConflict">중복 IP 또는 호스트명 · 해당 장비의 개별·일괄 초기화를 보류합니다.
+        <button type="button" class="btn small" id="showAddressConflicts">중복 장비 확인</button></p>` : ""}
+      ${writable && receipts.length ? `<button type="button" class="btn small" id="adminRecheck">활성 장비 전체 재점검</button>` : ""}
       ${priorAlerts}
       <p class="note" ${!S.run ? "hidden" : ""}>RADIUS 응답 시간 초과(Tmout &gt; Acc+Rej), 포트 링크 이벤트 증가, 백본 CRC·포트 수신 오류 증가${th.crc_min != null ? `(${th.crc_min}개 이상)` : "(당시 기준 미저장)"}를 표시합니다.${!writable ? " 카운터는 조회 전용입니다." : ""}</p>
       ${items.length ? `<div style="overflow-x:auto"><table class="dev-table vrrp-table admin-table"><thead><tr><th>상태</th><th>종류</th><th>장비</th><th>대상</th><th>값</th><th>언제</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
-        : verified && !ifnetCount && !priorAlerts ? '<div class="vrrp-ack ok"><b>✓ 경고 없음</b></div>' : ""}
+        : verified && !ifnetCount && !priorAlerts && !receipts.length ? '<div class="vrrp-ack ok"><b>✓ 경고 없음</b></div>' : ""}
       ${writable && items.length ? `<p class="note" style="margin-top:12px">‘장비 카운터 초기화’는 장비에서 명령을 실행합니다. 명령이 없는 항목은 ‘앱 비교 기준 갱신’으로 현재 측정값만 새 기준으로 저장합니다.
         처리 기록은 ‘이력·보고서’에서 확인하세요.</p>` : ""}</div>${renderIfnetRows()}`;
     $$("[data-admin-gap]", el).forEach(button => button.addEventListener("click", () => {
@@ -2605,16 +2799,34 @@ ${lines.join("\n\n")}`,[
       try{await viewIfnet(row);}catch(e){toast(e.message);}finally{button.disabled=false;}
     }));
     $("#adminClearAll", el)?.addEventListener("click", () => openBulk(runId));
+    $("#showAddressConflicts", el)?.addEventListener("click", () => {
+      switchTab("settings");
+      $("#accountFilter").value = "all";
+      renderDeviceAccountStates();
+      ($("#devBody .row-err [data-f=host]") || $("#addDev"))?.focus();
+    });
     $("#adminRecheck", el)?.addEventListener("click", () => {
       if (canClearAdmin(runId)) startManualCheck(false);
     });
+    // Polling redraws the table. A row index is only valid in its original run.
+    const restoreClearFocus = source => {
+      if (S.tab !== "admin") return;
+      const {clear, clearRun} = source.dataset;
+      const current = $(`[data-clear="${clear}"][data-clear-run="${clearRun}"]`, el);
+      (current || $("#adminRecheck", el) || $('.tabs [data-tab="admin"]'))?.focus();
+    };
+    if (focusedClear) restoreClearFocus(focusedClear);
     $$("[data-clear]", el).forEach((b) => b.addEventListener("click", async () => {
       const it = items[Number(b.dataset.clear)];
       b.disabled = true;
       try {
         const selected = {device: it.dev.id, key: it.check.key, target: it.target};
         const approved = await confirmAdminClear("/api/admin/clear", selected, runId);
-        if (!approved) return;
+        if (!approved) {
+          b.disabled = false;
+          restoreClearFocus(b);
+          return;
+        }
         const {result: r, recheck} = approved;
         const action = r.device_command ? "장비 카운터를 초기화했습니다." : "앱 비교 기준만 갱신했습니다.";
         const next = !recheck ? "다음 점검에서 반영됩니다." : r.recheck ? "재점검을 시작했습니다." : "재점검을 시작하지 못했습니다.";
@@ -2646,16 +2858,30 @@ ${lines.join("\n\n")}`,[
   // 버튼 여러 개 고르는 확인 창(브라우저 confirm은 예/아니요 두 개뿐이라 직접 그림)
   function choose(message, buttons) {
     return new Promise((resolve) => {
-      const wrap = document.createElement("div");
+      const wrap = document.createElement("dialog");
       wrap.className = "choose-wrap";
-      wrap.innerHTML = `<div class="choose" role="dialog" aria-modal="true"><div class="choose-msg">${esc(message)}</div>
+      wrap.setAttribute("aria-label", message.split("\n", 1)[0]);
+      wrap.innerHTML = `<div class="choose"><div class="choose-msg">${esc(message)}</div>
         <div class="choose-btns">${buttons.map((b, i) => `<button class="btn ${b.primary ? "primary" : b.ghost ? "ghost" : ""}" data-i="${i}">${esc(b.label)}</button>`).join("")}</div></div>`;
-      const done = (v) => { wrap.remove(); document.removeEventListener("keydown", onKey); resolve(v); };
-      const onKey = (ev) => { if (ev.key === "Escape") done(null); };
+      const done = (v) => { wrap.close(); wrap.remove(); resolve(v); };
+      const controls = $$("[data-i]", wrap);
+      const initial = buttons.findIndex(b => b.initial);
+      (controls[initial] || wrap.querySelector(".btn.primary") || controls[0]).autofocus = true;
+      wrap.addEventListener("cancel", ev => { ev.preventDefault(); done(null); });
+      wrap.addEventListener("keydown", ev => {
+        if (ev.key !== "Tab") return;
+        const first = wrap.querySelector(".choose-msg[tabindex]") || controls[0];
+        const last = controls.at(-1);
+        if (ev.shiftKey ? ev.target === first : ev.target === last) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first).focus();
+        }
+      });
       wrap.addEventListener("click", (ev) => { const b = ev.target.closest("[data-i]"); if (b) done(buttons[Number(b.dataset.i)].value); else if (ev.target === wrap) done(null); });
-      document.addEventListener("keydown", onKey);
       document.body.appendChild(wrap);
-      wrap.querySelector(".btn.primary")?.focus();
+      wrap.showModal();
+      const body = wrap.querySelector(".choose-msg");
+      if (body.scrollHeight > body.clientHeight) body.tabIndex = 0;
     });
   }
 
@@ -2665,6 +2891,7 @@ ${lines.join("\n\n")}`,[
     if (S.vrrpOpening) { filter = "open"; offset = 0; }
     // Keep the user's requested list separate from the last successful response.
     S.vrrpTarget = {filter, offset};
+    updateVrrpActions();
     const path = `/api/vrrp?limit=${VRRP_PAGE}&offset=${offset}${filter === "open" ? "&open=1" : ""}`;
     const loaded = await loadAux("vrrp", path, { items: [], unacked: 0 });
     if (loaded) {
@@ -2674,6 +2901,23 @@ ${lines.join("\n\n")}`,[
       if (offset && !S.vrrp.items.length) return loadVrrp(filter, 0);
     }
     return loaded;
+  }
+
+  function vrrpHold() {
+    if (S.st?.engine.running || S.manualCheck || S.startCheckRequest || S.loadingCheck)
+      return "점검 중 · 완료 후 확인 및 기준 재설정 가능";
+    if (S.st?.engine.admin_busy || S.ackBusy) return "관리자 작업 중 · 완료 후 확인 및 기준 재설정 가능";
+    return S.vrrpTarget || S.vrrpNeedsRefresh ? "최신 VRRP 이력을 확인하는 중입니다." : "";
+  }
+
+  function updateVrrpActions() {
+    if (S.tab !== "history" || !S.historyVrrp) return;
+    const note = $("#tab-vrrp [data-vrrp-hold]");
+    if (!note) return;
+    const hold = vrrpHold();
+    if (note.textContent !== hold) note.textContent = hold;
+    note.hidden = !hold;
+    $$("#tab-vrrp [data-ack]").forEach(b => b.disabled = !!hold);
   }
 
   function renderVrrp() {
@@ -2721,6 +2965,7 @@ ${lines.join("\n\n")}`,[
       ${S.vrrpChanged ? '<p class="err" role="alert">미확인 기록이 바뀌어 확인과 기준 재설정을 보류했습니다. 새 기록을 읽고 다시 선택하세요.</p>' : ""}
       ${pending || flagged.length ? `<div class="vrrp-ack">
         <div><b>미확인 ${pending}건</b>${flagged.length ? ` · 지금 ‘역할 변화’로 표시 중: ${flagged.map((d) => esc(d.name)).join(", ")}` : ""}
+          <div role="status" data-vrrp-hold hidden></div>
           <div class="hint">${writable ? `장비명을 누르면 해당 장비의 모든 페이지에서 미확인 기록을 처리하고 앱의 VRRP 비교 기준을 다시 설정합니다.<br>
             <b>전체 확인</b>은 미확인 기록이 없는 장비도 포함합니다. 어느 쪽이든 활성 장비 전체 ${recheckTotal}대의 재점검을 요청하며 장비 카운터는 유지됩니다.` : "최신 점검과 연결 상태를 확인한 후 처리할 수 있습니다."}</div></div>
         ${writable ? `<div class="actions" style="margin:0;flex-wrap:wrap">${[...new Map([...openDevs, ...flagged.map((d) => [d.id, d.name])]).entries()].map(([id, name]) => `<button class="btn small" data-ack="${esc(id)}">${esc(name)} 확인 및 기준 재설정</button>`).join("")}
@@ -2734,15 +2979,16 @@ ${lines.join("\n\n")}`,[
       ${items.length ? `<div style="overflow-x:auto"><table class="dev-table vrrp-table"><thead><tr><th>상태</th><th>변경 시각</th><th>백본</th><th>그룹 (인터페이스/VRID)</th><th>변경</th><th>발견</th><th>장비 로그</th></tr></thead><tbody>${rows}</tbody></table></div>`
         : `<div class="empty"><b>${count || unavailable ? "이 페이지에 표시할 기록이 없습니다." : "해당하는 VRRP 이력이 없습니다."}</b></div>`}
     </div>`;
+    updateVrrpActions();
     $$("[data-vf],[data-page]", el).forEach((b) => b.addEventListener("click", async () => {
       await loadVrrp(b.dataset.vf || S.vrrpFilter, Number(b.dataset.page || 0));
       if (S.tab === "history" && S.historyVrrp) renderVrrp();
     }));
     $$("[data-ack]", el).forEach((b) => b.addEventListener("click", async () => {
-      if (S.ackBusy || S.auxFailed?.vrrp || !canAcknowledge()) return;
+      if (vrrpHold() || S.auxFailed?.vrrp || !canAcknowledge()) return;
       if (pending > open.length && !confirm(`${b.dataset.ack ? "선택한 장비" : "전체 장비"}의 다른 페이지에 있는 미확인 기록도 처리하고 앱의 VRRP 비교 기준을 다시 설정합니다. 활성 장비 전체 ${recheckTotal}대의 재점검을 요청할까요?`)) return;
       S.ackBusy = true;
-      b.disabled = true;
+      updateVrrpActions();
       try {
         const device = b.dataset.ack || null;
         const revision = device ? revisions.devices[device] ?? "0:0:0" : revisions.all;
@@ -3843,10 +4089,67 @@ ${lines.join("\n\n")}`,[
       renderDeviceAccountStates();
       $($("#deleteActions").hidden ? "#addDev" : "#cancelDelete").focus();
     };
-    $("#pasteClose").onclick = () => { $("#bulkBox").hidden = true; $("#addDev").focus(); };
+    $("#pasteClose").onclick = () => {
+      if (!appliedPasteEdit) clearPasteDraft(false);
+      $("#bulkBox").hidden = true;
+      $("#addDev").focus();
+    };
     $("#deleteDevices").onclick = () => setDeleteMode(true);
     $("#cancelDelete").onclick = () => setDeleteMode(false);
     $("#bulkDelete").onclick = () => deleteDeviceRows(selectedDeviceRows());
+  }
+
+  // An applied list is already in the editable table. Keep the source text
+  // for recovery until that table revision is acknowledged, without replay.
+  let appliedPasteEdit = 0;
+  function clearPasteDraft(saved) {
+    appliedPasteEdit = 0;
+    $("#bulkText").value = "";
+    $("#bulkText").readOnly = false;
+    $("#bulkApply").disabled = false;
+    $("#pasteRoles").replaceChildren();
+    $("#bulkNote").textContent = saved ? "목록을 저장했습니다." : "";
+    $("#bulkNote").classList.remove("paste-error");
+    $("#pasteClose").textContent = "입력 취소";
+  }
+
+  function capturePasteDraft() {
+    const input = $("#bulkText");
+    if (!input?.value) return null;
+    const note = $("#bulkNote");
+    return {text:input.value, start:input.selectionStart, end:input.selectionEnd, scroll:input.scrollTop,
+      hidden:$("#bulkBox").hidden, message:note.textContent, error:note.classList.contains("paste-error"),
+      roles: $$("#pasteRoles select").map(el => ({line:Number(el.dataset.line),
+        label:el.previousElementSibling.textContent, role:el.value}))};
+  }
+
+  function restorePasteDraft(draft) {
+    if (!draft) return;
+    const input = $("#bulkText");
+    input.value = draft.text;
+    $("#bulkBox").hidden = draft.hidden;
+    $("#bulkNote").textContent = draft.message;
+    $("#bulkNote").classList.toggle("paste-error", draft.error);
+    renderPasteRoles(draft.roles);
+    input.setSelectionRange(draft.start, draft.end);
+    input.scrollTop = draft.scroll;
+    if (appliedPasteEdit) lockAppliedPaste();
+  }
+
+  function lockAppliedPaste() {
+    $("#bulkApply").disabled = true;
+    $("#bulkText").readOnly = true;
+    $("#pasteClose").textContent = "닫기";
+  }
+
+  function renderPasteRoles(rows) {
+    const target = $("#pasteRoles");
+    target.innerHTML = rows.map(row => `<label>
+      <span>${esc(row.label ?? ((row.line + 1) + "행 · " + (row.name ? row.name + " · " : "") + row.host))}</span>
+      <select class="input" data-line="${row.line}"><option value="">구분 선택</option>
+        <option value="BB">백본</option><option value="MM">MM</option><option value="WLC">WLC</option>
+      </select></label>`).join("");
+    $$("select", target).forEach((el, i) => { el.value = rows[i].role || ""; });
   }
 
   function renderSettings() {
@@ -3864,8 +4167,14 @@ ${lines.join("\n\n")}`,[
     const creds = st.credentials || {};
     const credCard = Object.entries(st.credential_profiles).map(([p, label]) => {
       const c = creds[p];
-      return `<form class="cred" data-profile="${p}">
+      return `<form class="cred" data-profile="${p}" data-version="${esc(st.credential_version)}">
         <div class="cred-head"><b>${esc(label)}</b><span class="badge unknown" ${p === "shared" ? 'id="sharedStorageBadge"' : ""}>${c ? `입력됨: ${esc(c.username)}` : "미입력"}</span></div>
+        <div class="note" role="alert" data-account-conflict hidden>
+          다른 창에서 공통 계정이 변경됐습니다. 저장하거나 지우지 않았습니다.
+          다시 불러오면 이 창의 공통 계정 입력만 초기화됩니다.
+          <button type="button" class="btn small" data-reload-account>다시 불러오기</button>
+        </div>
+        <p class="note" data-account-draft role="status" hidden></p>
         <div class="form-row">
           <div class="field"><label for="user-${esc(p)}">아이디</label><input id="user-${esc(p)}" class="input" name="username" autocomplete="username" value="${esc(c?.username || "")}"></div>
           <div class="field"><label for="pass-${esc(p)}">비밀번호</label><input id="pass-${esc(p)}" class="input" name="password" type="password" autocomplete="current-password" placeholder="${c ? "변경할 때만 입력" : ""}"></div>
@@ -3937,10 +4246,12 @@ ${lines.join("\n\n")}`,[
         <span id="accountFilterEmpty" class="note" role="status" hidden>해당하는 장비가 없습니다.</span>
         <datalist id="clusterNames"><option value="IN"><option value="OUT"></datalist>
         <div id="bulkBox" class="bulk" hidden>
-          <label for="bulkText">한 줄에 장비 한 대씩 구분(백본/MM/WLC), 이름, IP, WLC 클러스터(IN/OUT)를 붙여넣으세요. SSH 22번을 사용합니다. 같은 IP의 장비는 갱신됩니다. 잘못된 IP가 있으면 전체 저장을 보류합니다.</label>
+          <label for="bulkText">한 줄에 장비 한 대씩 구분(백본/MM/WLC), 이름, IP, WLC 클러스터(IN/OUT)를 붙여넣으세요. SSH 22번을 사용합니다. 같은 IP의 장비는 갱신됩니다. 기존 장비는 IP 뒤에 IN/OUT을 적을 때만 소속이 바뀝니다. 잘못된 IP가 있으면 전체 저장을 보류합니다.</label>
           <textarea class="input mono" id="bulkText" rows="7" spellcheck="false" placeholder="백본	백본 1호기	10.10.0.1&#10;MM	MM-01	10.10.1.10&#10;WLC	WLC-IN-01	10.10.2.11	IN&#10;WLC	WLC-OUT-01	10.10.3.11	OUT&#10;서울 백본	10.20.0.1&#10;태평 백본	10.30.0.1"></textarea>
-          <div class="actions" style="justify-content:flex-start;margin-top:8px"><button class="btn small primary" id="bulkApply">목록 적용</button><button type="button" class="btn small" id="pasteClose">닫기</button><span class="note" id="bulkNote"></span></div>
+          <div id="pasteRoles"></div>
+          <div class="actions" style="justify-content:flex-start;margin-top:8px"><button class="btn small primary" id="bulkApply">목록 적용</button><button type="button" class="btn small" id="pasteClose">입력 취소</button><span class="note" id="bulkNote" role="status"></span></div>
         </div>
+        <p class="note warn-t" id="addressConflicts" role="status" hidden></p>
         <div class="table-scroll" role="region" aria-label="점검 장비 설정 표" tabindex="0"><table class="dev-table"><thead><tr><th id="targetHeading">다음 점검</th><th>구분</th><th>이름</th><th>접속 IP</th><th class="wlc-fields">WLC 클러스터</th><th>접속 방식 · 추가 설정</th><th>접속 관리</th></tr></thead><tbody id="devBody">${devRows}</tbody></table></div>
         <p class="note" id="devAutoNote" role="status" style="font-weight:600"></p>
         <button type="button" class="btn primary small" id="applyAddresses" hidden>주소 변경 적용</button>
@@ -4033,7 +4344,7 @@ ${lines.join("\n\n")}`,[
         <p>백본의 UP 인터페이스·LACP·OSPF·VRRP 역할·전원·팬과 WLC Connection-Type의 변화를 감지합니다. 계획 작업을 마친 뒤 실제 구성을 확인하고 필요한 장비만 ‘점검 장비’에서 다시 설정하세요.</p>
         <button class="btn small danger" id="resetAll">전체 비교 기준 초기화</button>
       </div></div></details>
-      <div class="actions settings-save"><span class="err" id="saveErr" role="alert"></span><button class="btn primary" id="saveCfg" disabled>변경사항 저장</button></div>
+      <div class="actions settings-save"><span class="err" id="saveErr" role="alert"></span><span id="settingsPending" role="status" hidden></span><button class="btn primary" id="saveCfg" disabled>변경사항 저장</button></div>
     </div>`;
 
     for (const button of $$(".settings-nav button", el)) {
@@ -4065,6 +4376,8 @@ ${lines.join("\n\n")}`,[
     updateScheduleAvailability();
     for (const form of $$(".cred", el)) {
       form.onsubmit = event => { event.preventDefault(); void changeCredential(form, false); };
+      form.oninput = () => updateCredentialControls();
+      $("[data-reload-account]", form).onclick = reloadSharedAccount;
       const clear = $("[data-clear]", form);
       if (clear) clear.onclick = () => changeCredential(form, true);
     }
@@ -4081,7 +4394,7 @@ ${lines.join("\n\n")}`,[
     };
     renderDeviceAccountStates();
     // Validate the whole paste before touching a live row or queuing autosave.
-    function pastedDevice(line, existing) {
+    function pastedDevice(line, existing, selectedRole) {
       const fields = line.split(/[\s,;]+/).filter(Boolean);
       const addresses = fields.filter(s => /\d+\.\d+\.\d+\./.test(s));
       if (addresses.length !== 1) return {error:"관리 IP를 한 개 입력하세요."};
@@ -4096,22 +4409,26 @@ ${lines.join("\n\n")}`,[
       if (extra.length || ports.length > 1 || (ports.length && ports[0] !== "22")) {
         return {error:"SSH 포트는 22만 사용할 수 있습니다."};
       }
-      const same = existing.get(host);
+      const matches = existing.get(host) || [];
+      if (matches.length > 1) return {error:"기존 장비에 중복 IP가 있습니다. 먼저 장비 목록의 중복을 해소하세요."};
+      const same = matches[0];
       const labels = fields.slice(0,index);
       const roleTokens = labels.filter(s => /^(백본|BB|backbone|MM|mobility|WLC|컨트롤러|controller)$/i.test(s));
       const roles = new Set(roleTokens.map(s => /^(백본|BB|backbone)$/i.test(s) ? "BB" : /^(MM|mobility)$/i.test(s) ? "MM" : "WLC"));
-      const clusters = new Set(fields.filter(s => /^(IN|OUT)$/i.test(s)).map(s => s.toUpperCase()));
+      const clusters = new Set((same ? tail : fields).filter(s => /^(IN|OUT)$/i.test(s)).map(s => s.toUpperCase()));
       if (roles.size > 1 || clusters.size > 1) return {error:"한 장비에 서로 다른 구분이나 클러스터가 입력되었습니다."};
       const roleTok = roleTokens[0];
-      const role = roleTok ? [...roles][0]
-        : same ? $("[data-f=role]", same).value : /백본|BB/i.test(line) ? "BB" : /MM/i.test(line) ? "MM" : "WLC";
       const roleIndex = labels.indexOf(roleTok);
-      const name = labels.filter((s, i) => i !== roleIndex && !/^(IN|OUT)$/i.test(s)).join(" ");
-      const clusterToken = tail.find(s => /^(IN|OUT)$/i.test(s)) || (line.match(/(?:^|[\s,;\t-])(IN|OUT)(?=$|[\s,;\t-])/i) || [])[1];
-      const cluster = role === "WLC" && clusterToken ? clusterToken.toUpperCase() : "";
+      const name = labels.filter((s, i) => i !== roleIndex && (same || !/^(IN|OUT)$/i.test(s))).join(" ");
+      const clusterToken = tail.find(s => /^(IN|OUT)$/i.test(s)) ||
+        (!same && (line.match(/(?:^|[\s,;\t-])(IN|OUT)(?=$|[\s,;\t-])/i) || [])[1]);
       // 현장명은 장비 이름에도 쓰인다. 기본 양식은 전체 이름으로만 식별한다.
       const templateName = labels.slice(roleIndex === 0 ? 1 : 0).join(" ").toLowerCase();
       const fx = fixedDevs().find(f => f.name.toLowerCase() === templateName);
+      // A hostname alone is not evidence that the endpoint is a WLC.
+      const knownRole = roleTok ? [...roles][0] : same ? $("[data-f=role]", same).value : fx?.role;
+      const role = knownRole || selectedRole;
+      const cluster = role === "WLC" && clusterToken ? clusterToken.toUpperCase() : "";
       if ((fx && (fx.role !== role || (cluster && !fx.cluster?.endsWith(" " + cluster)))) ||
           (same && role !== $("[data-f=role]", same).value)) {
         return {error:"등록된 장비 또는 기본 양식과 장비 구분·클러스터가 다릅니다. IP와 이름을 확인하세요."};
@@ -4125,19 +4442,25 @@ ${lines.join("\n\n")}`,[
           return {error:"기존 접속 방식 또는 포트와 다릅니다. 장비 설정을 확인하세요."};
         }
       }
-      return {host, tr, role, name, cluster};
+      return {host, tr, role, name, cluster, chooseRole:!knownRole};
     }
 
-    $("#bulkApply").addEventListener("click", () => {
+    $("#bulkText").addEventListener("input", () => {
+      $("#pasteRoles").replaceChildren();
+      $("#bulkNote").textContent = "";
+    });
+    $("#bulkApply").addEventListener("click", async () => {
       const input = $("#bulkText"), note = $("#bulkNote"), body = $("#devBody");
-      const existing = new Map(devTrs().map(tr => [$("[data-f=host]",tr).value.trim(), tr]));
+      const choices = new Map($$("#pasteRoles select").map(el => [Number(el.dataset.line), el.value]));
+      const ambiguous = [];
+      const existing = addressGroups(devTrs(), rowAddress);
       const devices = [], errors = [], hosts = new Set(), targets = new Set();
       const lines = input.value.split("\n");
       let firstError = -1;
       lines.forEach((raw, i) => {
         const line = raw.trim();
         if (!line) return;
-        const device = pastedDevice(line, existing);
+        const device = pastedDevice(line, existing, choices.get(i));
         const {host, tr} = device;
         if (device.error || hosts.has(host) || targets.has(tr)) {
           if (firstError === -1) firstError = i;
@@ -4146,6 +4469,7 @@ ${lines.join("\n\n")}`,[
         }
         hosts.add(host);
         if (tr) targets.add(tr);
+        if (device.chooseRole) ambiguous.push({...device, line:i});
         devices.push(device);
       });
       note.setAttribute("role", "status");
@@ -4163,6 +4487,29 @@ ${lines.join("\n\n")}`,[
         }
         return;
       }
+      if (ambiguous.some(d => !d.role)) {
+        renderPasteRoles(ambiguous);
+        note.classList.add("paste-error");
+        note.textContent = "전체 저장 보류 · 새 장비의 구분을 선택한 뒤 목록 적용을 누르세요.";
+        $$("#pasteRoles select").find(el => !el.value)?.focus();
+        return;
+      }
+      const moves = [];
+      for (const {tr, host, cluster} of devices) {
+        if (!tr?.dataset.id || !cluster || tr.dataset.slot) continue;
+        const before = $("[data-f=cluster]",tr).value.trim();
+        if (before === cluster || !$("[data-f=cluster_primary]",tr).checked) continue;
+        moves.push(host + " · " + (before || "미지정") + " → " + cluster);
+      }
+      if (moves.length) {
+        const edit = deviceEdit;
+        const accepted = await choose("대표 WLC 소속을 변경할까요?\n" + moves.join("\n"), [
+          {label:"취소",value:false,initial:true}, {label:"소속 변경 적용",value:true,primary:true}
+        ]);
+        if (!accepted) return;
+        if (!body.isConnected || deviceEdit !== edit) { toast("장비 목록이 변경되었습니다. 다시 확인하세요."); return; }
+      }
+      $("#pasteRoles").replaceChildren();
       for (const {host, tr, role, name, cluster} of devices) {
         if (!tr) {
           body.insertAdjacentHTML("beforeend", devRow({id:"", name:name || host, role, host, port:22, protocol:"ssh", enabled:true, cluster_primary:false, cluster}, body.children.length, null));
@@ -4180,17 +4527,19 @@ ${lines.join("\n\n")}`,[
       $("#accountFilter").value = "all";
       renderDeviceAccountStates();
       note.textContent = "새로 " + (devices.length - targets.size) + "대, 갱신 " + targets.size + "대 · 장비 목록에서 저장 상태를 확인하세요.";
+      appliedPasteEdit = deviceEdit;
+      lockAppliedPaste();
       saveDevices();
-      input.value = "";
     });
     $("#addManual").addEventListener("click", () => {
       $("#addDeviceDialog").close();
       $("#bulkBox").hidden = true;
       $("#accountFilter").value = "all";
       const body = $("#devBody");
-      body.insertAdjacentHTML("beforeend", devRow({ id: "", name: "", role: "WLC", host: "", port: 22, protocol: "ssh", enabled: true, cluster_primary: false }, body.children.length, null));
+      body.insertAdjacentHTML("beforeend", devRow({ id: "", name: "", role: "", host: "", port: 22, protocol: "ssh", enabled: false, cluster_primary: false }, body.children.length, null));
       bindDevRows(); deviceEdit++; S.devDirty = true;
       renderDeviceAccountStates();
+      reviewAddresses();
       const tr = body.lastElementChild;
       tr.scrollIntoView({ behavior: "smooth", block: "center" });
       $("[data-f=role]", tr).focus();
@@ -4261,7 +4610,7 @@ ${lines.join("\n\n")}`,[
     </td>`;
   }
 
-  const deviceNameExample = role => ({BB:"예: 백본 3호기", MM:"예: MM-01", WLC:"예: WLC-IN-01"})[role];
+  const deviceNameExample = role => ({BB:"예: 백본 3호기", MM:"예: MM-01", WLC:"예: WLC-IN-01"})[role] || "장비 이름";
   function deviceBaseline(id, time) {
     if (!id || !time) return '<span class="note">기준값 · 첫 점검 후 생성</span>';
     return `<button type="button" class="btn small ghost" data-reset="${esc(id)}" title="저장 ${full(time)}">기준값 다시 잡기</button>`;
@@ -4391,7 +4740,9 @@ ${lines.join("\n\n")}`,[
   function devRow(d, i, btime) {
     return `<tr data-row-key="${esc(d.row_key || ++rowRenderSeq)}" data-id="${esc(d.id)}" data-device-type="${esc(d.device_type || "")}">
       ${targetCell(d)}
-      <td><select class="input" data-f="role">${["BB", "MM", "WLC"].map((r) => `<option value="${r}" ${d.role === r ? "selected" : ""}>${ROLE[r]}</option>`).join("")}</select></td>
+      <td><select class="input" data-f="role" aria-label="장비 구분" required>
+        ${d.role ? "" : '<option value="" disabled selected>구분 선택</option>'}
+        ${["BB", "MM", "WLC"].map((r) => `<option value="${r}" ${d.role === r ? "selected" : ""}>${ROLE[r]}</option>`).join("")}</select></td>
       <td><input class="input" data-f="name" value="${esc(d.name)}" placeholder="${deviceNameExample(d.role)}" ${d.restore_detected_hostname ? 'data-restore-detected="1"' : ""}></td>
       ${deviceFields(d,btime)}</tr>`;
   }
@@ -4487,8 +4838,9 @@ ${lines.join("\n\n")}`,[
       if (pick.checked) count++;
       if (!tr.hidden) visible++;
       control.parentElement.hidden = selecting;
-      control.disabled = busy || deviceSaving;
-      control.nextElementSibling.textContent = control.checked ? "포함" : "제외";
+      const needsRole = !$("[data-f=role]",tr).value;
+      control.disabled = busy || deviceSaving || needsRole;
+      control.nextElementSibling.textContent = needsRole ? "대기" : control.checked ? "포함" : "제외";
     }
     $("#bulkDelete").textContent = `선택한 ${count}대 삭제`;
     $("#bulkDelete").disabled = !count || busy || deviceSaving;
@@ -4554,6 +4906,7 @@ ${lines.join("\n\n")}`,[
     if (!selected.length && !slots.length) {
       rows.forEach(tr=>tr.remove());
       renderDeviceAccountStates();
+      reviewAddresses(false);
       if(pendingEdits) devSaveTimer=setTimeout(saveDevices,1200);
       else $("#devAutoNote").textContent="✓ 자동 저장됨";
       return;
@@ -4571,6 +4924,7 @@ ${lines.join("\n\n")}`,[
             || (!tr.dataset.id && slots.includes(tr.dataset.slot))) tr.remove();
       }
       renderBar();renderVerdict();renderTopo();renderDeviceAccountStates();
+      reviewAddresses(false);
       $("#devAutoNote").textContent=res.cleanup_warning || "✓ 자동 저장됨";
     } catch(e) {showSaveError(e.message);}
     finally {
@@ -4617,7 +4971,13 @@ ${lines.join("\n\n")}`,[
         $("[data-transport]",tr).textContent = connectionLabel(proto.value,port.value);
       };
       function showRole() {
+        const chosen = tr.dataset.role === "" && !!role.value;
         tr.dataset.role = role.value;
+        if (role.value) role.removeAttribute("aria-invalid");
+        if (chosen) {
+          control.checked = true;
+          updateRosterControls();
+        }
         if (!tr.dataset.slot) $("[data-f=name]",tr).placeholder = deviceNameExample(role.value);
         const rd = $("[data-f=cluster_primary]", tr), cl = $("[data-f=cluster]", tr);
         rd.disabled = cl.disabled = !!tr.dataset.slot || role.value !== "WLC";
@@ -4679,27 +5039,70 @@ ${lines.join("\n\n")}`,[
   }
 
   let savingCredential = false;
+  function credentialEdited(form) {
+    const {username, password, remember} = form.elements;
+    return username.value !== username.defaultValue || !!password.value || remember.checked !== remember.defaultChecked;
+  }
+  function sharedAccountDraft(form) {
+    if (REMOTE || S.st.engine.demo || !S.st.credentials?.shared || !credentialEdited(form)) return false;
+    const current = currentAccounts();
+    return S.st.config.devices.some(d => d.enabled && d.host && !deviceReadiness(d, current).exception);
+  }
   function updateCredentialControls() {
     const wait = $("#credentialWait");
     if (!wait) return;
     const running = !!(S.st.engine.running || S.startCheckRequest || S.manualCheck);
     wait.hidden = !running;
-    for (const button of $$("#tab-settings .cred button")) button.disabled = running || savingCredential;
+    for (const form of $$("#tab-settings .cred")) {
+      const stale = form.dataset.conflict || form.dataset.version !== S.st.credential_version;
+      $("[data-account-conflict]", form).hidden = !stale;
+      const draft = $("[data-account-draft]", form);
+      draft.hidden = !!stale || savingCredential || !sharedAccountDraft(form);
+      if (!draft.hidden) {
+        const message = `저장 전입니다. 현재 공통 계정은 ${S.st.credentials.shared.username}입니다. 새 계정을 사용하려면 ‘계정 저장’을 누르세요.`;
+        if (draft.textContent !== message) draft.textContent = message;
+      }
+      for (const button of $$("button", form)) {
+        button.disabled = savingCredential || (!button.hasAttribute("data-reload-account") && (running || !!stale));
+      }
+    }
     for (const field of $$("#tab-settings .cred input:not([name=remember])")) field.readOnly = savingCredential;
     for (const field of $$("#tab-settings .cred [name=remember]")) field.disabled = savingCredential || !S.st.keyring;
   }
 
-  async function changeCredential(form, clear) {
-    if (savingCredential || S.st.engine.running || S.startCheckRequest || S.manualCheck) return;
+  async function reloadSharedAccount() {
+    if (savingCredential) return;
+    savingCredential = true;
+    updateCredentialControls();
+    try {
+      await refreshState();
+      if (S.failCount) { toast("연결 후 계정을 다시 불러오세요."); return; }
+      for (const form of $$("#tab-settings .cred")) form.reset();
+      renderSettings();
+      $("#user-shared")?.focus();
+    } finally {
+      savingCredential = false;
+      updateCredentialControls();
+    }
+  }
+
+  async function changeCredential(form, clear, forCheck = false) {
+    if (savingCredential || S.st.engine.running || (S.startCheckRequest && !forCheck) || S.manualCheck) return;
+    if (form.dataset.conflict || form.dataset.version !== S.st.credential_version) {
+      updateCredentialControls();
+      return;
+    }
     const profile = form.dataset.profile;
     const fields = new FormData(form);
-    const payload = {profile, clear};
+    // Polling can refresh S.st while an older form is still visible.
+    const payload = {profile, clear, credential_version:form.dataset.version};
     if (!clear) {
       payload.username = fields.get("username").trim();
       payload.password = fields.get("password");
       payload.remember = fields.has("remember");
       if (!payload.username || !payload.password) {
         toast("아이디와 비밀번호를 입력한 뒤 저장하세요.");
+        if (forCheck) gotoCredentials();
         return;
       }
     }
@@ -4708,7 +5111,10 @@ ${lines.join("\n\n")}`,[
     try {
       const result = await api("/api/credentials", payload);
       // A device autosave can invalidate the following state refresh.
-      if (result.credentials) S.st.credentials = result.credentials;
+      if (result.credentials) {
+        S.st.credentials = result.credentials;
+        S.st.credential_version = result.credential_version;
+      }
       accountRead++;
       clearAccountReadiness();
       accountReadAt = 0;
@@ -4717,12 +5123,21 @@ ${lines.join("\n\n")}`,[
       }
       await refreshState();
       renderSettings();
+      if (forCheck) {
+        if (result.note) { toast(result.note); return; }
+        return result.credential_version;
+      }
       if (profile === "shared" && !clear && lookupDraft) {
         $("#lookupReturnNote").hidden = true;
         resumeLookup();
       }
       toast(result.note || (clear ? "계정을 지웠습니다." : "계정을 저장했습니다. 상단에서 점검을 시작하세요."));
     } catch (e) {
+      if (e.statusCode === "credential_changed") {
+        for (const item of $$("#tab-settings .cred")) {
+          if (item.dataset.version === payload.credential_version) item.dataset.conflict = "true";
+        }
+      }
       toast(e.message);
     } finally {
       savingCredential = false;
@@ -4746,7 +5161,8 @@ ${lines.join("\n\n")}`,[
         ...(forRender ? {row_key:tr.dataset.rowKey} : {}),
         ...(forRender && sameEndpoint ? {detected_hostname:saved.detected_hostname, detected_model_label:saved.detected_model_label} : {}),
         ...(g("name").dataset.restoreDetected === "1" ? {restore_detected_hostname:true} : {}),
-        ...(!fx && role === "BB" && g("model_label") ? {model_label:g("model_label").value.trim()} : {}), port, protocol, cluster_primary: g("cluster_primary").checked, cluster: g("cluster").value.trim(),
+        ...(!fx && g("model_label") ? {model_label:g("model_label").value.trim()} : {}),
+        port, protocol, cluster_primary: g("cluster_primary").checked, cluster: g("cluster").value.trim(),
         device_type: (tr.dataset.deviceType || "").replace(/_telnet$/, "") + ((tr.dataset.deviceType || "") && g("protocol").value === "telnet" ? "_telnet" : "") };
     });
   }
@@ -4791,19 +5207,25 @@ ${lines.join("\n\n")}`,[
     const credentials = new Map();
     for (const form of $$("#tab-settings .cred")) {
       const {username, password, remember} = form.elements;
-      if (username.value !== username.defaultValue || password.value || remember.checked !== remember.defaultChecked) {
-        credentials.set(form.dataset.profile, {username:username.value, password:password.value, remember:remember.checked});
+      if (credentialEdited(form)) {
+        credentials.set(form.dataset.profile, {username:username.value, password:password.value,
+          remember:remember.checked, version:form.dataset.version, conflict:form.dataset.conflict});
       }
     }
-    return {manual:manualEdits(), credentials, remotePassword:$("#mPw")?.value,
+    return {manual:manualEdits(), credentials, paste:capturePasteDraft(), remotePassword:$("#mPw")?.value,
       retry:$("#retryDeviceSave")?.hidden === false, deviceNote:$("#devAutoNote")?.textContent};
   }
 
   function updateSettingsSave() {
-    $("#saveCfg").disabled = savingSettings || !manualEdits().size;
+    const count = [...manualEdits().values()].flat().filter(item => item.value !== item.saved).length;
+    $("#saveCfg").disabled = savingSettings || !count;
+    const note = $("#settingsPending");
+    note.hidden = !count;
+    note.textContent = count ? (savingSettings ? "저장 중…" : "저장하지 않은 변경 " + count + "개") : "";
   }
 
   function restoreSettingsDraft(draft) {
+    restorePasteDraft(draft.paste);
     for (const selector of Object.values(manualSections)) {
       for (const field of $$(selector, $("#tab-settings"))) {
         field.dataset.saved = inputValue(field);
@@ -4822,6 +5244,8 @@ ${lines.join("\n\n")}`,[
     for (const form of $$("#tab-settings .cred")) {
       const values = draft.credentials.get(form.dataset.profile);
       if (!values) continue;
+      form.dataset.version = values.version;
+      if (values.conflict) form.dataset.conflict = values.conflict;
       form.elements.username.value = values.username;
       form.elements.password.value = values.password;
       form.elements.remember.checked = values.remember;
@@ -5551,18 +5975,18 @@ ${lines.join("\n\n")}`,[
   });
 
   function settingsBusy() {
-    return deviceSaving || deletingDevices || changingTarget || pendingSchedule ||
+    return window.NetcheckTopology?.isSaving() || deviceSaving || deletingDevices || changingTarget || pendingSchedule ||
       savingSettings || savingCredential || accountBusy || $("#retryBackup").disabled;
   }
   $("#quitBtn").addEventListener("click", async ({currentTarget:button}) => {
     if (button.disabled || S.closed) return;
     if (settingsBusy()) return toast("저장 중입니다. 완료된 뒤 다시 종료하세요.");
     const draft = captureSettingsDraft();
-    const unsaved = draft.manual.size || draft.credentials.size || draft.remotePassword;
+    const unsaved = window.NetcheckTopology?.hasChanges() || draft.manual.size || draft.credentials.size || draft.remotePassword || (draft.paste && !appliedPasteEdit);
     const message = backgroundRegistered(S.st)
       ? "Windows 예약 등록됨 · " + (backgroundWarning(S.st) || (LOCAL ? "프로그램 종료 후에도 정해진 시간에 자동 점검합니다." : "창을 닫아도 정해진 시간에 자동 점검합니다."))
       : "끄면 이 프로그램의 자동 점검도 멈춥니다.";
-    const prompt = unsaved ? "저장하지 않은 계정·설정 변경을 버리고 종료할까요? 입력을 유지하려면 취소하세요." : "프로그램을 끌까요?";
+    const prompt = unsaved ? "저장하지 않은 계정·설정·구성도 또는 붙여넣은 목록을 버리고 종료할까요? 입력을 유지하려면 취소하세요." : "프로그램을 끌까요?";
     const backup = S.st.backup_write_failed;
     if (!confirm([prompt, S.devDirty && "장비 목록은 저장한 뒤 종료합니다.",
       backup && "복구용 사본은 최신 상태가 아닙니다.", message].filter(Boolean).join("\n"))) return;
@@ -5606,6 +6030,16 @@ ${lines.join("\n\n")}`,[
       return;
     }
     document.body.innerHTML = `<div style="display:grid;place-items:center;height:100vh;font-size:18px;color:#5b6577">프로그램을 껐습니다. 이 탭을 닫아도 됩니다.<br><br>다시 켜려면 ‘웹 버전으로 실행’을 실행하세요.</div>`;
+  });
+
+  // Keep the browser on this draft if the user cancels a reload. Never
+  // start a second save from an unload event or bypass address review.
+  if (!REMOTE) window.addEventListener("beforeunload", event => {
+    if (S.closed) return;
+    if (!S.devDirty && !deviceSaving && !$("#bulkText")?.value && !savingSettings &&
+        !manualEdits().size && !window.NetcheckTopology?.hasChanges() && !window.NetcheckTopology?.isSaving()) return;
+    event.preventDefault();
+    event.returnValue = true;
   });
 
   // 창을 다시 열거나(최소화 해제) 휴대폰 화면을 다시 켜면 바로 최신 상태로

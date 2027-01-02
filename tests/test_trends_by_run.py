@@ -83,6 +83,14 @@ class SelectedTrends(unittest.TestCase):
             with self.subTest(query=query), self.assertRaises(ValueError):
                 self.app.handle_get("/api/trends", query)
 
+    def test_history_identity_returns_only_the_requested_saved_name_and_host(self):
+        old = self.save(1, a=dict(reading(), name="전 장비", host="192.0.2.11", secret="no"))
+        new = self.save(2, a=reading())
+        self.assertEqual(self.query(old, device="a", identity="1"), {"name":"전 장비", "host":"192.0.2.11"})
+        self.assertEqual(self.query(new, device="a", identity="1"), {})
+        code, _ = self.app.handle_get("/api/trends", {"run":str(old), "device":"absent", "identity":"1"})
+        self.assertEqual(code, 404)
+
     def test_missing_memory_slot_is_partial_on_charts_and_reports(self):
         from io import BytesIO
         from openpyxl import load_workbook

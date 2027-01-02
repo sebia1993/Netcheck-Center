@@ -25,6 +25,27 @@ class SharedCredentialWrites(TestCase):
         self.save = {"profile": "shared", "username": "replacement", "password": "second"}
         self.clear = {"profile": "shared", "clear": True}
 
+    def versioned(self, body):
+        return {**body, "credential_version": self.creds.edit_snapshot()["credential_version"]}
+
+    def test_stale_account_version_never_saves_or_clears_even_when_name_is_unchanged(self):
+        old = self.versioned(self.save)
+        changed = dict(old, username="fixture", password="updated")
+        code, reply = self.app.handle_post("/api/credentials", changed)
+        self.assertEqual(code, 200)
+        self.assertNotEqual(reply["credential_version"], old["credential_version"])
+        self.assertNotIn("updated", str(reply))
+        code, error = self.app.handle_post("/api/check", {"credential_version": old["credential_version"]})
+        self.assertEqual((code, error["status"]), (409, "credential_changed"))
+        self.assertFalse(self.engine.running)
+        for body in (old, self.clear, dict(old, clear=True), dict(old, profile="aruba")):
+            code, error = self.app.handle_post("/api/credentials", body)
+            self.assertEqual((code, error["status"]), (409, "credential_changed"))
+            self.assertEqual(self.creds.get(), Credential("fixture", "updated"))
+        self.assertEqual(self.app.handle_post("/api/credentials", self.versioned(self.clear))[0], 200)
+        self.assertEqual(self.app.handle_post("/api/credentials", changed)[0], 409)
+        self.assertIsNone(self.creds.get())
+
     def test_save_and_clear_wait_for_explicit_retry_after_each_kind_of_check(self):
         before = self.creds.review_shared()
         for trigger in ("manual", "auto", "device-recheck"):
@@ -40,9 +61,9 @@ class SharedCredentialWrites(TestCase):
                     self.assertEqual(status, 409)
                     self.assertIn("점검", reply["error"])
                 self.assertEqual(self.creds.review_shared(), before)
-        self.assertEqual(self.app.handle_post("/api/credentials", self.save)[0], 200)
+        self.assertEqual(self.app.handle_post("/api/credentials", self.versioned(self.save))[0], 200)
         self.assertEqual(self.creds.get().username, "replacement")
-        self.assertEqual(self.app.handle_post("/api/credentials", self.clear)[0], 200)
+        self.assertEqual(self.app.handle_post("/api/credentials", self.versioned(self.clear))[0], 200)
         self.assertIsNone(self.creds.get())
 
     def test_automatic_check_waits_for_an_admitted_credential_write(self):
@@ -64,7 +85,7 @@ class SharedCredentialWrites(TestCase):
                 with patch.object(self.creds, action, delayed_write), patch.object(
                         self.engine, "_run", lambda *_: self.creds.review_shared()):
                     try:
-                        write = pool.submit(self.app.handle_post, "/api/credentials", body)
+                        write = pool.submit(self.app.handle_post, "/api/credentials", self.versioned(body))
                         self.assertTrue(writing.wait(5))
                         check = pool.submit(start)
                         self.assertTrue(starting.wait(5))
