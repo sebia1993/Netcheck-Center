@@ -709,23 +709,47 @@
     const octets = host.split(".");
     return octets.length === 4 && octets.every(o => /^(?:0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255);
   }
+  const rowAddress = tr => $("[data-f=host]",tr).value.trim();
   function reviewAddresses(showNotice = true) {
-    const previous = new Map(settingsBase.devices.map(d => [d.id, d.host]));
+    const previous = new Map(settingsBase.devices.map(d => [d.id, d]));
     const changes = [], errors = [];
-    for (const tr of devTrs()) {
+    const rows = devTrs(), conflicts = new Map();
+    const numbered = new Map(rows.filter(tr => !isEmptyTemplate(tr)).map((tr, i) => [tr, i + 1]));
+    let legacy = 0;
+    for (const [address, group] of addressGroups(rows, rowAddress)) {
+      if (group.length < 2) continue;
+      const added = group.some(tr => {
+        const old = previous.get(tr.dataset.id);
+        return !old || managementAddress(old.host) !== address ||
+          old.port !== Number($("[data-f=port]", tr).value || 22) ||
+          old.protocol !== $("[data-f=protocol]", tr).value;
+      });
+      if (!added) legacy += group.length;
+      const positions = group.slice(0, 3).map(tr => numbered.get(tr) + "행").join(" · ");
+      const text = "중복 IP 또는 호스트명 · " + positions + (group.length > 3 ? " 외 " + (group.length - 3) + "행" : "");
+      for (const tr of group) conflicts.set(tr, {added, text});
+    }
+    const warning = $("#addressConflicts");
+    warning.hidden = !legacy;
+    warning.textContent = legacy ? "IP 또는 호스트명이 중복된 장비 " + legacy + "대 · 해당 주소의 카운터 초기화를 보류합니다. 주소를 수정하거나 중복 장비를 삭제하세요." : "";
+    for (const tr of rows) {
       const field = $("[data-f=host]", tr), host = field.value.trim();
-      const old = previous.get(tr.dataset.id);
+      const old = previous.get(tr.dataset.id)?.host;
       const changed = old && host.toLowerCase() !== old.toLowerCase();
       const invalid = (/^[\d.]+$/.test(host) && !validIPv4(host)) ||
         (host && !/^[A-Za-z0-9.:\-]{1,253}$/.test(host));
       const missing = !host && (old || (!tr.dataset.slot && $("[data-f=enabled]",tr).checked));
       const message = $("[data-address-note]", tr);
-      field.setAttribute("aria-invalid", String(!!(invalid || missing)));
-      tr.classList.toggle("row-err", !!(invalid || missing));
-      message.hidden = !invalid && !missing && !changed;
+      const duplicate = conflicts.get(tr);
+      message.id = "address-note-" + tr.dataset.rowKey;
+      field.setAttribute("aria-describedby", message.id);
+      field.setAttribute("aria-label", ($("[data-f=name]", tr).value.trim() || "새 장비") + " 접속 IP");
+      field.setAttribute("aria-invalid", String(!!(invalid || missing || duplicate)));
+      tr.classList.toggle("row-err", !!(invalid || missing || duplicate));
+      message.hidden = !invalid && !missing && !changed && !duplicate;
       message.textContent = invalid ? "올바른 IP 또는 호스트명을 입력하세요." :
-        missing ? "IP 입력 중" : changed ? old + " → " + host : "";
-      if (invalid || missing) errors.push({tr, missing, old});
+        missing ? "IP 입력 중" : duplicate ? duplicate.text : changed ? old + " → " + host : "";
+      if (invalid || missing || duplicate?.added) errors.push({tr, missing, old, duplicate});
       if (changed) {
         changes.push({tr, old, host});
         const undo = document.createElement("button");
@@ -745,6 +769,7 @@
     if (showNotice && errors.length) {
       const first = errors[0];
       note.textContent = "장비 목록 전체 저장 보류 · " + errors.length + "행 확인 필요" +
+        (first.duplicate ? " · " + first.duplicate.text : "") +
         (first.missing && first.old ? " · IP 입력 중 · 이전 주소 유지" : "");
     } else if (showNotice && changes.length) {
       note.textContent = "기존 주소 변경 " + changes.length + "대 · 주소 변경 적용 시 새 장비로 등록되어 비교 기준이 달라집니다.";
@@ -806,7 +831,7 @@
     const body = $("#devBody");
     if (body && !body.dataset.autosave) {
       body.dataset.autosave = 1;
-      if (S.devDirty) reviewAddresses();
+      reviewAddresses(!!S.devDirty);
       $("#applyAddresses").onclick = () => {
         clearTimeout(devSaveTimer);
         void saveDevices(true);
@@ -2368,6 +2393,26 @@
     return { crc: dev.platform === "aos-s" ? ac.crc_aoss : ac.crc_comware, radius: ac.radius, port: ac.port }[key] || "";
   }
 
+  function managementAddress(value) {
+    const host = (value || "").trim().toLowerCase();
+    if (!host.includes(":")) return host.replace(/\.+$/, "");
+    try {
+      const key = new URL("http://[" + host + "]/").hostname;
+      const mapped = key.match(/^\[::ffff:([\da-f]+):([\da-f]+)\]$/);
+      return mapped ? mapped.slice(1).flatMap(word => [parseInt(word, 16) >> 8, parseInt(word, 16) & 255]).join(".") : key;
+    } catch (_) { return host; }
+  }
+  function addressGroups(rows, readHost) {
+    const groups = new Map();
+    for (const row of rows) {
+      const key = managementAddress(readHost(row));
+      if (!key) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    }
+    return groups;
+  }
+
   function currentReceipts() {
     const receipts = S.st?.admin_receipts;
     return !historicalRun() && receipts?.run_id === S.run?.id ? receipts?.items || [] : [];
@@ -2664,9 +2709,12 @@ ${lines.join("\n\n")}`,[
     const runId = S.run?.id;
     const writable = canClearAdmin(runId);
     const th = S.run?.summary?.thresholds || {};
-    const devices = (S.st?.config?.devices || []).filter((d) => d.enabled !== false && S.run?.devices?.[d.id]?.connected);
+    const roster = S.st?.config?.devices || [];
+    const conflicts = new Set([...addressGroups(roster, d => d.host).values()]
+      .filter(group => group.length > 1).flat().map(d => d.id));
+    const devices = roster.filter((d) => d.enabled !== false && S.run?.devices?.[d.id]?.connected);
     const receipts = currentReceipts();
-    const categories = devices.flatMap(d => (d.role === "WLC" ? ["radius","port"] : d.role === "BB" ? ["crc"] : [])
+    const categories = devices.filter(d => !conflicts.has(d.id)).flatMap(d => (d.role === "WLC" ? ["radius","port"] : d.role === "BB" ? ["crc"] : [])
       .filter(key => clearCmdFor(d,key)).map(key => ({device:d.id,key})));
     // Bulk commands affect the entire category even when a previous action covered only one port.
     const blocked = categories.length > 0 && categories.every(c =>
@@ -2681,6 +2729,8 @@ ${lines.join("\n\n")}`,[
         control = `<strong class="warn">${reason}</strong><div class="hint">재전송하지 말고 재점검하세요.</div>`;
       } else if (clearedRow(it)) {
         control = '<span class="badge neutral">처리 완료 · 다음 점검에 반영</span>';
+      } else if (writable && conflicts.has(it.dev.id)) {
+        control = '<strong class="warn-t">주소 중복 · 초기화 보류</strong>';
       } else if (writable) {
         const title = cmd ? "장비에서 실행: " + cmd.replace("{target}", it.target)
           : "장비에 초기화 명령을 보내지 않고 앱의 비교 기준만 갱신합니다.";
@@ -2701,6 +2751,8 @@ ${lines.join("\n\n")}`,[
         ${writable && categories.length ? `<button class="btn small" id="adminClearAll" aria-controls="bulkPanel" style="margin-left:auto" ${blocked ? 'disabled aria-describedby="adminOutcome"' : ""}>일괄 작업</button>` : ""}</div>
       ${adminCoverage(coverage)}
       ${adminOutcome(receipts, items, blocked)}
+      ${writable && conflicts.size ? `<p class="note warn-t" id="adminAddressConflict">중복 IP 또는 호스트명 · 해당 장비의 개별·일괄 초기화를 보류합니다.
+        <button type="button" class="btn small" id="showAddressConflicts">중복 장비 확인</button></p>` : ""}
       ${writable && receipts.length ? `<button type="button" class="btn small" id="adminRecheck">활성 장비 전체 재점검</button>` : ""}
       ${priorAlerts}
       <p class="note" ${!S.run ? "hidden" : ""}>RADIUS 응답 시간 초과(Tmout &gt; Acc+Rej), 포트 링크 이벤트 증가, 백본 CRC·포트 수신 오류 증가${th.crc_min != null ? `(${th.crc_min}개 이상)` : "(당시 기준 미저장)"}를 표시합니다.${!writable ? " 카운터는 조회 전용입니다." : ""}</p>
@@ -2718,6 +2770,12 @@ ${lines.join("\n\n")}`,[
       try{await viewIfnet(row);}catch(e){toast(e.message);}finally{button.disabled=false;}
     }));
     $("#adminClearAll", el)?.addEventListener("click", () => openBulk(runId));
+    $("#showAddressConflicts", el)?.addEventListener("click", () => {
+      switchTab("settings");
+      $("#accountFilter").value = "all";
+      renderDeviceAccountStates();
+      ($("#devBody .row-err [data-f=host]") || $("#addDev"))?.focus();
+    });
     $("#adminRecheck", el)?.addEventListener("click", () => {
       if (canClearAdmin(runId)) startManualCheck(false);
     });
@@ -4144,6 +4202,7 @@ ${lines.join("\n\n")}`,[
           <div id="pasteRoles"></div>
           <div class="actions" style="justify-content:flex-start;margin-top:8px"><button class="btn small primary" id="bulkApply">목록 적용</button><button type="button" class="btn small" id="pasteClose">입력 취소</button><span class="note" id="bulkNote" role="status"></span></div>
         </div>
+        <p class="note warn-t" id="addressConflicts" role="status" hidden></p>
         <div class="table-scroll" role="region" aria-label="점검 장비 설정 표" tabindex="0"><table class="dev-table"><thead><tr><th id="targetHeading">다음 점검</th><th>구분</th><th>이름</th><th>접속 IP</th><th class="wlc-fields">WLC 클러스터</th><th>접속 방식 · 추가 설정</th><th>접속 관리</th></tr></thead><tbody id="devBody">${devRows}</tbody></table></div>
         <p class="note" id="devAutoNote" role="status" style="font-weight:600"></p>
         <button type="button" class="btn primary small" id="applyAddresses" hidden>주소 변경 적용</button>
@@ -4301,7 +4360,9 @@ ${lines.join("\n\n")}`,[
       if (extra.length || ports.length > 1 || (ports.length && ports[0] !== "22")) {
         return {error:"SSH 포트는 22만 사용할 수 있습니다."};
       }
-      const same = existing.get(host);
+      const matches = existing.get(host) || [];
+      if (matches.length > 1) return {error:"기존 장비에 중복 IP가 있습니다. 먼저 장비 목록의 중복을 해소하세요."};
+      const same = matches[0];
       const labels = fields.slice(0,index);
       const roleTokens = labels.filter(s => /^(백본|BB|backbone|MM|mobility|WLC|컨트롤러|controller)$/i.test(s));
       const roles = new Set(roleTokens.map(s => /^(백본|BB|backbone)$/i.test(s) ? "BB" : /^(MM|mobility)$/i.test(s) ? "MM" : "WLC"));
@@ -4342,7 +4403,7 @@ ${lines.join("\n\n")}`,[
       const input = $("#bulkText"), note = $("#bulkNote"), body = $("#devBody");
       const choices = new Map($$("#pasteRoles select").map(el => [Number(el.dataset.line), el.value]));
       const ambiguous = [];
-      const existing = new Map(devTrs().map(tr => [$("[data-f=host]",tr).value.trim(), tr]));
+      const existing = addressGroups(devTrs(), rowAddress);
       const devices = [], errors = [], hosts = new Set(), targets = new Set();
       const lines = input.value.split("\n");
       let firstError = -1;
@@ -4776,6 +4837,7 @@ ${lines.join("\n\n")}`,[
     if (!selected.length && !slots.length) {
       rows.forEach(tr=>tr.remove());
       renderDeviceAccountStates();
+      reviewAddresses(false);
       if(pendingEdits) devSaveTimer=setTimeout(saveDevices,1200);
       else $("#devAutoNote").textContent="✓ 자동 저장됨";
       return;
@@ -4793,6 +4855,7 @@ ${lines.join("\n\n")}`,[
             || (!tr.dataset.id && slots.includes(tr.dataset.slot))) tr.remove();
       }
       renderBar();renderVerdict();renderTopo();renderDeviceAccountStates();
+      reviewAddresses(false);
       $("#devAutoNote").textContent=res.cleanup_warning || "✓ 자동 저장됨";
     } catch(e) {showSaveError(e.message);}
     finally {

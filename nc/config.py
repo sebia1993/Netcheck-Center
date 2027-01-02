@@ -247,6 +247,31 @@ def normalize_device(raw: dict[str, Any], index: int, *, loading: bool = False) 
 
 from .topology import normalize as normalize_topology
 
+
+def management_address(host: str) -> str:
+    """Compare management addresses without DNS queries or rewriting saved values."""
+    host = host.strip()
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host.lower().rstrip(".")
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+def duplicate_addresses(devices: list[dict]) -> dict[str, list[int]]:
+    """Include disabled rows, but ignore empty placeholders for unconfigured devices."""
+    rows: dict[str, list[int]] = {}
+    for index, device in enumerate(devices, 1):
+        address = management_address(device.get("host", ""))
+        if address:
+            rows.setdefault(address, []).append(index)
+    return {address: group for address, group in rows.items() if len(group) > 1}
+
+
+def duplicate_device_ids(devices: list[dict]) -> set[str]:
+    return {devices[index - 1]["id"] for group in duplicate_addresses(devices).values() for index in group}
+
+
 def validate(cfg: dict[str, Any], *, loading: bool = False, previous_devices=None) -> dict[str, Any]:
     raw_ssh = dict((cfg or {}).get("ssh") or {})
     from .model_command_policy import extra_item_parts
@@ -266,6 +291,18 @@ def validate(cfg: dict[str, Any], *, loading: bool = False, previous_devices=Non
         unchanged = (old is not None and d.get("host") == old["host"]
                      and d.get("role") == old["role"] and (old["enabled"] or d.get("enabled") is False))
         devices.append(normalize_device(d, i, loading=loading or unchanged))
+    if not loading:
+        # Existing collisions may be corrected incrementally. Never add a member
+        # to one or create a new collision, even from a stale settings patch.
+        for address, rows in duplicate_addresses(devices).items():
+            for index in rows:
+                device = devices[index - 1]
+                old = (previous_devices or {}).get(device["id"])
+                if (not old or management_address(old["host"]) != address
+                        or old["port"] != device["port"] or old["protocol"] != device["protocol"]
+                        or not cfg["devices"][index - 1].get("id")):
+                    positions = " · ".join(f"{row}행" for row in rows)
+                    raise ConfigError(f"중복 IP 또는 호스트명 · {address} ({positions}) · 장비 주소를 확인하세요.")
     removed = cfg.get("removed_fixed_slots", [])
     if type(removed) is not list or any(type(slot) is not str or slot not in FIXED for slot in removed):
         raise ConfigError("삭제된 기본 장비 목록이 올바르지 않습니다.")

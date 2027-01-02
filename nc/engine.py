@@ -2522,7 +2522,7 @@ class Engine:
         """관리자 확인 목록의 항목을 지웁니다.
         1) 설정 → 관리자 확인 지우기 명령이 있으면 장비에서 실행(예: Comware 'reset counters interface <포트>')
         2) 프로그램 기준(확인 시점의 카운터)을 지금 값으로 저장 → 이후 늘어난 것만 다시 목록에 오름"""
-        from .config import ConfigError, check_clear_command, check_clear_template, ssh_for
+        from .config import ConfigError, check_clear_command, check_clear_template, duplicate_device_ids, ssh_for
 
         if key not in self.ADMIN_KEYS:
             return {"ok": False, "error": "지울 수 없는 항목입니다."}
@@ -2534,6 +2534,9 @@ class Engine:
             return self._admin_conflict()
         if dev is None or res is None:
             return {"ok": False, "error": "장비 또는 점검 결과를 찾을 수 없습니다."}
+        if device_id in duplicate_device_ids(cfg["devices"]):
+            return {"ok": False, "conflict": True,
+                    "error": f"중복 IP 또는 호스트명 · {dev['host']} · 설정에서 중복을 해소한 뒤 초기화하세요."}
         chk = next((c for c in res.get("checks", []) if c.get("key") == key), None)
         items = (chk or {}).get("items") or []
         targets = [i["target"] for i in items if not target or i["target"] == target]
@@ -2707,7 +2710,7 @@ class Engine:
         장비마다 동시에, 장비 안에서는 명령을 차례로. 지운 뒤 프로그램 기준도 0부터 다시 셈."""
         from concurrent.futures import ThreadPoolExecutor
 
-        from .config import ConfigError, DEFAULTS, check_clear_template, ssh_for
+        from .config import ConfigError, DEFAULTS, check_clear_template, duplicate_device_ids, ssh_for
 
         cfg = self.cfg.get()
         try:
@@ -2730,9 +2733,14 @@ class Engine:
         def exclude(device, reason, *, partial=False):
             exclusions.append({"id": device["id"], "name": device["name"], "reason": reason, "partial": partial})
 
+        conflicts = duplicate_device_ids(cfg["devices"])
         for d in cfg["devices"]:
             res = results.get(d["id"])
             if not d.get("enabled", True) or d["role"] not in ("BB", "WLC"):
+                continue
+            if d["id"] in conflicts:
+                exclude(d, f"중복 IP 또는 호스트명 · {d['host']} · 설정에서 중복을 해소하세요.")
+                skipped.append(d["name"])
                 continue
             if not res or not res.get("connected"):
                 exclude(d, "접속 실패" if res else "점검 결과 없음")

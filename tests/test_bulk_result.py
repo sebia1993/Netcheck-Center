@@ -146,7 +146,8 @@ class BulkResultTests(TestCase):
         devices = self.app.engine.cfg.data["devices"]
         for name in ("offline", "missing", "unconfigured", "paused", "mm"):
             role = {"mm": "MM", "unconfigured": "WLC"}.get(name, "BB")
-            devices.append(dict(devices[0], id=name, name=name, role=role, enabled=name != "paused"))
+            devices.append(dict(devices[0], id=name, name=name, host=f"192.0.2.{len(devices)+1}",
+                                role=role, enabled=name != "paused"))
             if name != "missing":
                 self.fake.run["devices"][name] = {"connected": name != "offline"}
         request = self.approve()
@@ -165,7 +166,7 @@ class BulkResultTests(TestCase):
 
     def test_exclusion_changed_after_review_requires_a_new_approval(self):
         devices = self.app.engine.cfg.data["devices"]
-        devices.append(dict(devices[0], id="offline", name="offline"))
+        devices.append(dict(devices[0], id="offline", name="offline", host="192.0.2.2"))
         request = self.approve()
         devices[-1]["name"] = "another name"
         self.assertEqual(self.app.handle_post(self.path, request)[0], 409)

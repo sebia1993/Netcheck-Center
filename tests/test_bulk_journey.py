@@ -86,6 +86,76 @@ class BulkJourney(unittest.TestCase):
         expect(page.locator("#tab-admin")).to_be_visible()
         return page
 
+    def test_duplicate_manual_entry_marks_both_rows_until_corrected(self):
+        from playwright.sync_api import expect
+
+        page = self.page
+        page.locator('.tabs [data-tab="settings"]').click()
+        page.locator("#addDev").click()
+        page.locator("#addManual").click()
+        row = page.locator("#devBody tr[data-id='']:not([data-slot])").last
+        row.locator("[data-f=role]").select_option("BB")
+        row.locator("[data-f=name]").fill("백본 2호기")
+        row.locator("[data-f=host]").fill("192.0.2.1")
+        expect(page.locator("#devAutoNote")).to_contain_text("전체 저장 보류")
+        expect(page.locator("#devAutoNote")).to_contain_text("중복 IP")
+        expect(page.locator("#devBody .row-err [data-f=host][aria-invalid=true]")).to_have_count(2)
+        expect(page.locator("#devBody .row-err [data-address-note]:visible")).to_have_count(2)
+        expect(page.locator("#applyAddresses")).to_be_hidden()
+        self.assertEqual(len(self.engine.cfg.get()["devices"]), 3)
+        row.locator("[data-f=host]").fill("192.0.2.20")
+        expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+        expect(page.locator("#devBody .row-err")).to_have_count(0)
+        self.assertEqual(self.engine.cfg.get()["devices"][-1]["host"], "192.0.2.20")
+        existing = page.locator("#devBody [data-id=bb1]")
+        existing.locator("[data-f=host]").fill("192.0.2.20")
+        expect(page.locator("#devAutoNote")).to_contain_text("중복 IP")
+        expect(page.locator("#applyAddresses")).to_be_hidden()
+        existing.get_by_role("button", name="기존 주소 복원").click()
+        expect(existing.locator("[data-f=host]")).to_have_value("192.0.2.1")
+        expect(page.locator("#devBody .row-err")).to_have_count(0)
+
+    def test_legacy_duplicates_hold_resets_but_allow_unrelated_edits_and_commands(self):
+        import json
+        from nc.config import ConfigStore
+        from nc.demo import DEMO_CONFIG
+        from playwright.sync_api import expect
+
+        cfg = self.engine.cfg.get()
+        cfg["devices"] = [dict(d, host="192.0.2.1" if d["role"] == "BB" else d["host"])
+                          for d in DEMO_CONFIG["devices"] if d["id"] in ("bb1", "bb2", "wlc1")]
+        path = self.engine.cfg.path
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.engine.cfg = ConfigStore(path)
+        self.world.devices_provider = lambda: self.engine.cfg.get()["devices"]
+        self.world.index = 19
+        self.engine.run_blocking("manual", now=time.time()-60)
+        self.engine.run_blocking("manual", now=time.time()-30)
+        page = self._open()
+        page.set_viewport_size({"width": 1366, "height": 920})
+        expect(page.locator("#adminAddressConflict")).to_contain_text("중복 IP")
+        expect(page.locator("#adminList .admin-table")).to_contain_text("주소 중복")
+        expect(page.locator("#adminList [data-clear]")).to_have_count(0)
+        page.locator("#showAddressConflicts").click()
+        expect(page.locator("#addressConflicts")).to_contain_text("2대")
+        expect(page.locator("#devBody .row-err")).to_have_count(2)
+        page.locator("#addDev").click()
+        page.locator("#bulkDev").click()
+        page.locator("#bulkText").fill("BB ambiguous 192.0.2.1")
+        page.locator("#bulkApply").click()
+        expect(page.locator("#bulkNote")).to_contain_text("중복 IP")
+        page.locator("#pasteClose").click()
+        page.locator("#devBody [data-id=wlc1] [data-f=name]").fill("unrelated")
+        expect(page.locator("#devAutoNote")).to_contain_text("자동 저장됨")
+        expect(page.locator("#addressConflicts")).to_be_visible()
+        page.locator('.tabs [data-tab="admin"]').click()
+        page.locator("#adminClearAll").click()
+        expect(page.locator("#bulkPanel")).to_contain_text("중복 IP")
+        expect(page.locator("#bulkPanel")).to_contain_text("초기화 1대 · 명령 2건")
+        page.locator("#bulkExecute").click()
+        expect(page.locator("#bulkResult")).to_be_visible()
+        self.assertEqual(self.commands, [("wlc1", RADIUS), ("wlc1", PORT)])
+
     def _individual_reset_and_reload(self, history_failure):
         from contextlib import nullcontext
         from unittest.mock import patch
